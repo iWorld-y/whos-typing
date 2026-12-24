@@ -25,8 +25,20 @@ func runWithInput(args []string, stdin io.Reader, out, errOut io.Writer) int {
 	}
 	code := 0
 	switch o.action {
-	case "exec":
-		code, err = control.RunSession(o.session, o.command, o.timeout, out)
+	case "exec", "command.status", "command.wait":
+		if o.action == "exec" && !o.async {
+			code, err = control.RunSession(o.session, o.command, o.timeout, out)
+			break
+		}
+		var info control.CommandInfo
+		if o.async {
+			info, err = control.SubmitCommand(o.session, o.command)
+		} else {
+			info, err = control.QueryCommand(o.commandID, o.action == "command.wait", o.timeout)
+		}
+		if err == nil {
+			code, err = printCommand(out, o, info)
+		}
 	case "session.read":
 		err = control.ReadSessionFor(o.session, out)
 	case "session.paste":
@@ -90,4 +102,30 @@ func runWithInput(args []string, stdin io.Reader, out, errOut io.Writer) int {
 		return 1
 	}
 	return code
+}
+
+// printCommand 将等待结果与查询本身的成功区分开，只有 wait 传递原退出码。
+func printCommand(out io.Writer, o options, info control.CommandInfo) (int, error) {
+	code := 0
+	if o.action == "command.wait" {
+		code = 1
+		if info.ExitCode != nil {
+			code = *info.ExitCode
+		}
+	}
+	if o.json {
+		return code, printJSON(out, info)
+	}
+	line := fmt.Sprintf("command_id=%s session_id=%s state=%s elapsed_ms=%d wait_timeout=%t", info.CommandID, info.SessionID, info.State, info.ElapsedMS, info.WaitTimeout)
+	if info.ExitCode != nil {
+		line += fmt.Sprintf(" exit_code=%d", *info.ExitCode)
+	}
+	if info.Message != "" {
+		line += " " + info.Message
+	}
+	if info.SuggestedAction != "" {
+		line += " " + info.SuggestedAction
+	}
+	_, err := fmt.Fprintln(out, line)
+	return code, err
 }

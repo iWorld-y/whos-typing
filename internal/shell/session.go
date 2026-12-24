@@ -21,6 +21,8 @@ import (
 )
 
 type request struct {
+	tracking           *control.Command
+	sent               bool
 	barrier            []byte
 	command            string
 	source             string
@@ -321,6 +323,7 @@ func (s *Session) onEnd() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closeTracking()
 	s.invalidatePaste(errors.New("目标窗格已关闭"))
 	if s.remote != nil && s.remote.attaching {
 		s.failAttach(s.remote, errors.New("终端会话已结束，远端接入未完成"))
@@ -344,6 +347,7 @@ func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.closeTracking()
 		s.invalidatePaste(errors.New("目标窗格已关闭"))
 		s.stopIdle()
 		s.mu.Unlock()
@@ -360,4 +364,21 @@ func (s *Session) Close() error {
 		}()
 	})
 	return err
+}
+
+// closeTracking 在关闭窗格或 Shell 退出时唤醒仍在追踪的调用方。
+func (s *Session) closeTracking() {
+	if r := s.queued; r != nil {
+		r.tracking.Interrupted("会话已关闭，命令未发送")
+	}
+	if r := s.active; r != nil {
+		if r.sent {
+			r.tracking.Unknown("会话已关闭，命令结果未知")
+		} else {
+			r.tracking.Interrupted("会话已关闭，命令未发送")
+		}
+	}
+	for r := range s.unconfirmed {
+		r.tracking.Unknown("会话已关闭，命令结果未知")
+	}
 }

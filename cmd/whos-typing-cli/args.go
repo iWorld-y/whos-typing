@@ -9,17 +9,36 @@ import (
 )
 
 type options struct {
-	action, session, command, direction, shell, tab, title string
-	timeout                                                time.Duration
-	json, focus, auto                                      bool
+	action, session, command, commandID, direction, shell, tab, title string
+	timeout                                                           time.Duration
+	json, focus, auto, async                                          bool
 }
 
 // parseArgs 只解析顶层选项，不拆分用户提供的命令字符串。
 func parseArgs(args []string) (options, error) {
 	var o options
 	var timeoutSet, sessionSet, separator bool
+	if len(args) > 1 && args[0] == "command" {
+		if args[1] != "status" && args[1] != "wait" {
+			return o, errors.New(usage)
+		}
+		o.action = "command." + args[1]
+		args = args[2:]
+	}
 	for len(args) > 0 {
 		switch args[0] {
+		case "--async":
+			if o.async || o.action != "" {
+				return o, errors.New("--async 仅可在执行命令时指定一次")
+			}
+			o.async, args = true, args[1:]
+			continue
+		case "--json":
+			if o.json {
+				return o, errors.New("--json 不能重复")
+			}
+			o.json, args = true, args[1:]
+			continue
 		case "--":
 			separator = true
 			args = args[1:]
@@ -45,8 +64,25 @@ func parseArgs(args []string) (options, error) {
 			}
 			args = args[2:]
 			continue
+		default:
+			if o.action != "" && o.commandID == "" && args[0] != "" && !strings.HasPrefix(args[0], "--") {
+				o.commandID, args = args[0], args[1:]
+				continue
+			}
 		}
 		break
+	}
+	if o.action != "" {
+		if o.commandID == "" || sessionSet || separator || len(args) != 0 || (timeoutSet && o.action != "command.wait") {
+			return o, errors.New(usage)
+		}
+		return o, nil
+	}
+	if o.async && timeoutSet {
+		return o, errors.New("--async 不等待执行结果，不能同时指定 --timeout")
+	}
+	if o.json && !o.async {
+		return o, errors.New("执行时 --json 需要与 --async 一起使用")
 	}
 	if len(args) == 0 {
 		return o, errors.New(usage)
@@ -54,7 +90,7 @@ func parseArgs(args []string) (options, error) {
 	if !separator && strings.HasPrefix(args[0], "--") {
 		return o, fmt.Errorf("未知选项: %s", args[0])
 	}
-	if separator || len(args) == 1 {
+	if separator || len(args) == 1 || o.async {
 		if len(args) != 1 {
 			return o, errors.New("命令必须作为一个完整参数传入")
 		}

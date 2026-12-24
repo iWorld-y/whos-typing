@@ -1,5 +1,6 @@
 """受管 SSH 会话隔离验收：临时 sshd + 独立 e2e GUI + 独立控制 socket。
 
+无需桌面时运行 python3 scripts/test-ssh-managed.py --lifecycle，使用真实 CLI 和无窗口工作区。
 用法: python3 scripts/test-ssh-managed.py --allow-desktop-focus GUI_BIN CLI_BIN
 两个二进制都须用 -tags e2e 构建。测试会将窗口置前并发送按键，只在可独占的桌面执行。
 """
@@ -19,9 +20,77 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-if len(sys.argv) != 4 or sys.argv[1] != "--allow-desktop-focus":
-    raise SystemExit(__doc__)
-GUI_BIN, CLI_BIN = sys.argv[2:]
+LIFECYCLE = sys.argv[1:] == ["--lifecycle"]
+if not LIFECYCLE:
+    if len(sys.argv) != 4 or sys.argv[1] != "--allow-desktop-focus":
+        raise SystemExit(__doc__)
+    GUI_BIN, CLI_BIN = sys.argv[2:]
+
+
+def stop(proc: subprocess.Popen[bytes]) -> None:
+    """先请求子进程退出，超时后强制结束并限时回收。"""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def lifecycle(d: pathlib.Path) -> None:
+    """独立复用连接只供本次测试使用，短相对路径避免 macOS socket 路径超限。"""
+    env = dict(os.environ, GOWORK="off", WT_LIFECYCLE_DIR=str(d), TMPDIR=str(d))
+    subprocess.run(
+        ["go", "build", "-tags=e2e", "-o", str(d / "cli"), "./cmd/whos-typing-cli"],
+        env=env,
+        check=True,
+        timeout=90,
+    )
+    master = subprocess.Popen(
+        [
+            "/usr/bin/ssh",
+            "-F",
+            "config",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-M",
+            "-N",
+            "-S",
+            "master",
+            "wt-fixture",
+        ],
+        cwd=d,
+    )
+    try:
+        end = time.monotonic() + 12
+        while not (d / "master").exists():
+            if master.poll() is not None or time.monotonic() >= end:
+                raise RuntimeError("隔离 SSH 复用连接未就绪")
+            time.sleep(0.05)
+        subprocess.run(
+            [
+                "go",
+                "test",
+                "-tags=e2e",
+                "-timeout",
+                "75s",
+                "-count=1",
+                "-v",
+                "-run",
+                "^TestCommandLifecycleSSH$",
+                "./internal/app",
+            ],
+            env=env,
+            check=True,
+            timeout=120,
+        )
+    finally:
+        stop(master)
 
 
 class Automation:
@@ -32,8 +101,8 @@ class Automation:
         self, method: str, params: dict[str, Any] | None = None, timeout: float = 10
     ) -> Any:
         s = socket.socket(socket.AF_UNIX)
-        s.connect(self.path)
         s.settimeout(timeout)
+        s.connect(self.path)
         try:
             s.sendall(
                 (
@@ -86,7 +155,10 @@ def wait_ready(
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="wt-managed-e2e-") as tmp:
+    base = pathlib.Path.cwd() / "output" if LIFECYCLE else None
+    if base:
+        base.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="wt-", dir=base) as tmp:
         d = pathlib.Path(tmp)
         for name in ("host", "client"):
             subprocess.run(
@@ -158,6 +230,10 @@ def main() -> None:
                     time.sleep(0.1)
             else:
                 raise RuntimeError("临时 SSH 服务未就绪")
+
+            if LIFECYCLE:
+                lifecycle(d)
+                return
 
             gui = subprocess.Popen([GUI_BIN], stdout=log, stderr=log, env=env)
             auto = Automation(auto_sock)
@@ -525,19 +601,11 @@ def main() -> None:
             print("PASS disconnect 后报告失效并拒绝新命令")
             print("ALL PASS managed-ssh")
         finally:
-            if gui is not None and gui.poll() is None:
-                gui.terminate()
-                try:
-                    gui.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    gui.kill()
-                    gui.wait()
-            server.terminate()
-            try:
-                server.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait()
+            if gui is not None:
+                stop(gui)
+            stop(server)
+            sshd_log.close()
+            log.close()
 
 
 if __name__ == "__main__":

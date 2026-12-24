@@ -9,6 +9,9 @@ import (
 )
 
 const usage = `用法: whos-typing-cli [--session ID] [--timeout 时间] [--] '命令'
+      whos-typing-cli [--session ID] --async [--json] [--] '命令'
+      whos-typing-cli command status COMMAND_ID [--json]
+      whos-typing-cli command wait COMMAND_ID [--timeout 时间] [--json]
       whos-typing-cli [--session ID] attach --remote --shell bash [--auto]
       whos-typing-cli [--session ID] session {read|release|focus}
       whos-typing-cli --session ID session paste --stdin
@@ -22,6 +25,8 @@ const usage = `用法: whos-typing-cli [--session ID] [--timeout 时间] [--] '�
       whos-typing-cli --help
       whos-typing-cli --version
 
+--async 受理后返回 command_id。等待超时后用同一 ID 查询或继续等待，不要重跑。
+command status 和 wait 只返回状态、耗时和退出码等信息。wait 完成时返回原退出码。
 多个会话时，执行、读取、控制、接入和分屏必须指定 --session。
 新窗口的完整 ID 如 session_01、tab_01，请原样使用；旧窗口的 ID 格式可能不同。
 要操作“这个会话”，先查询 session current --json，再固定返回的 ID。`

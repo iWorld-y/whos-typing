@@ -205,7 +205,29 @@ GUI 通过 SSH 等方式进入远端交互式 Bash 后，可以手动接入当�
 
 远端提示符出现后，如果后台程序继续输出，或分屏调整终端尺寸导致提示符重绘，CLI 可能报告远端状态未知。确认 GUI 仍显示目标服务器的空提示符；如果 Agent 仍持有控制权，先点击「接管」，或在允许时使用 `session release` 交还控制权。然后按一次回车，再执行 CLI 命令；手动接管后需先点击「交还 Agent」。也可以重新接入。
 
-可以使用 `./output/whos-typing-cli --session "$SESSION_ID" --timeout 30s '命令'` 限制等待时间。CLI 超时或断开时，命令可能仍在远端运行，结果未知。不要直接重试；先在 GUI 确认命令状态，必要时按 Ctrl+C。
+## 超时后追踪同一条命令
+
+同步执行仍输出原始终端内容并返回命令退出码。用 `--timeout 30s` 限制本次等待。新窗口受理后先返回 `command_id`，同步等待超时会在标准错误中显示该 ID 和后续命令。也可以直接异步提交。
+
+```sh
+./output/whos-typing-cli --session "$SESSION_ID" --async --json 'sleep 3; (exit 7)'
+COMMAND_ID='填入受理时返回的 command_id'
+./output/whos-typing-cli command status "$COMMAND_ID" --json
+./output/whos-typing-cli command wait "$COMMAND_ID" --timeout 30s --json
+```
+
+`status` 和 `wait` 只读，返回命令 ID、实际会话 ID、状态、从受理到当前或结束的毫秒数、退出码和必要提示。没有命令输出。窗口仍可显示输出，`session read` 提供会话快照。查询不获取控制权，也不切换焦点。
+
+- `running` 表示已受理，尚未收到终态证据，可能还在输入队列中。`wait_timeout: true` 只说明此次等待超时，可以继续等待同一 ID。
+- `completed` 表示收到匹配的完成通知，`exit_code` 保留实际值，包括非零值。仅凭 130 等数字不推测是否收到信号。
+- `interrupted` 表示排队请求已取消且确认未发送。`unknown` 表示失去可靠完成证据。两者退出码均为 `null`，不可根据提示符或会话重新就绪推断成功。
+- `command status` 查询成功返回 0。`command wait` 完成时返回原退出码，本次等待超时、中断、未知或查询失败时返回 1，请结合 JSON 判断。新版追踪请求不指定等待时间时单次等待上限为 24 小时。
+
+受管 SSH 使用独立通道中与请求匹配的 `DONE`。通道断开、Bash 退出或关闭会话时，已发出但缺少通知的命令记为未知。本地 Shell 和传统远端 Bash 只能尽力追踪，依赖当前绑定的开始标记和 `E:<code>`。检测到钩子失效、提示符缺少结束标记、断线或人工恢复放弃追踪时记为未知。钩子完全静默时可能继续显示运行中。不要自动重跑，必要时人工核对。
+
+记录仅在窗口进程内保留，跨会话共享，运行中的记录不淘汰，终态按结束先后保留最近 256 条。关闭窗格后仍可查到所属会话和关闭说明。窗口退出、记录淘汰或 ID 无效时不能再查到结果。协议版本仍为 2，`hello.command_tracking` 标明能力。旧版窗口仍支持原同步执行，追踪操作需升级。
+
+执行 `python3 scripts/test-ssh-managed.py --lifecycle` 可用临时本机 sshd、独立复用连接、无窗口工作区和真实 CLI 验证超时后仅执行一次、异步、关闭及断线。此模式无需桌面焦点。
 
 ## 检查
 

@@ -55,10 +55,11 @@ const protocolVersion = 2
 
 // clientConn 在同一连接先确认服务能力，再发送操作。
 type clientConn struct {
-	conn         net.Conn
-	read         *bufio.Reader
-	sessionPaste bool
-	managedSSH   bool
+	conn            net.Conn
+	read            *bufio.Reader
+	sessionPaste    bool
+	managedSSH      bool
+	commandTracking bool
 }
 
 func connectWorkspace(path string) (*clientConn, error) {
@@ -79,6 +80,7 @@ func connectWorkspace(path string) (*clientConn, error) {
 	}
 	c.sessionPaste = reply.SessionPaste
 	c.managedSSH = reply.ManagedSSH
+	c.commandTracking = reply.CommandTracking
 	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
@@ -212,25 +214,37 @@ func FocusSession(id string) error {
 func RunSession(id, command string, timeout time.Duration, out io.Writer) (int, error) {
 	return runSession(socketPath(directory()), id, command, timeout, out)
 }
-func runSession(path, id, command string, timeout time.Duration, out io.Writer) (int, error) {
+func runSession(path, id, command string, timeout time.Duration, out io.Writer) (code int, err error) {
 	c, err := connectWorkspace(path)
 	if err != nil {
 		return 1, err
 	}
 	defer c.conn.Close()
-	if timeout > 0 {
-		_ = c.conn.SetDeadline(time.Now().Add(timeout + 500*time.Millisecond))
+	req := request{SessionID: id, Command: command, Timeout: int64(timeout)}
+	if c.commandTracking {
+		req.Action = "command.exec"
 	}
-	if err := c.send(request{SessionID: id, Command: command, Timeout: int64(timeout)}); err != nil {
-		if timeoutError(err) {
-			return 1, errors.New("执行超时，结果未知，命令可能仍在执行")
-		}
+	c.commandDeadline(timeout)
+	if err := c.send(req); err != nil {
 		return 1, err
 	}
 	r, err := c.reply()
+	if err == nil && r.Phase == "accepted" && r.Command != nil {
+		// 在等待结果之前保留 ID，即使第二帧丢失也能继续查询。
+		accepted := *r.Command
+		defer func() {
+			if err != nil {
+				err = fmt.Errorf("%w。command_id=%s session_id=%s", err, accepted.CommandID, accepted.SessionID)
+				if r.Command == nil || r.Command.State == "running" {
+					err = fmt.Errorf("%w 可用 %s", err, accepted.actions())
+				}
+			}
+		}()
+		r, err = c.reply()
+	}
 	if err != nil {
 		if timeoutError(err) {
-			return 1, errors.New("执行超时，结果未知，命令可能仍在执行")
+			return 1, errors.New("本次等待超时，结果未知，命令可能仍在运行")
 		}
 		return 1, fmt.Errorf("终端连接已断开，结果未知: %w", err)
 	}
@@ -238,15 +252,64 @@ func runSession(path, id, command string, timeout time.Duration, out io.Writer) 
 		return 1, errors.New("终端响应格式错误")
 	}
 	if _, err := io.CopyN(out, c.read, r.Size); err != nil {
-		if timeoutError(err) {
-			return 1, errors.New("执行超时，结果未知，命令可能仍在执行")
-		}
 		return 1, fmt.Errorf("读取命令输出失败: %w", err)
 	}
 	if r.Error != "" {
 		return 1, errors.New(r.Error)
 	}
 	return r.ExitCode, nil
+}
+
+// commandDeadline 为本地准入和结果传输预留时间。
+func (c *clientConn) commandDeadline(timeout time.Duration) {
+	if timeout == 0 {
+		timeout = defaultCommandWait
+	}
+	_ = c.conn.SetDeadline(time.Now().Add(timeout).Add(5 * time.Second))
+}
+
+// SubmitCommand 异步提交，收到受理凭据后返回。
+func SubmitCommand(session, command string) (CommandInfo, error) {
+	return commandCall(socketPath(directory()), request{Action: "command.submit", SessionID: session, Command: command})
+}
+
+// QueryCommand 按 ID 查询或重新等待，不发送命令文本。
+func QueryCommand(id string, wait bool, timeout time.Duration) (CommandInfo, error) {
+	action := "command.status"
+	if wait {
+		action = "command.wait"
+	}
+	return commandCall(socketPath(directory()), request{Action: action, CommandID: id, Timeout: int64(timeout)})
+}
+
+func commandCall(path string, req request) (CommandInfo, error) {
+	c, err := connectWorkspace(path)
+	if err != nil {
+		return CommandInfo{}, err
+	}
+	defer c.conn.Close()
+	if !c.commandTracking {
+		return CommandInfo{}, errors.New("当前窗口不支持命令追踪，请升级 Who's Typing 窗口")
+	}
+	timeout := time.Duration(req.Timeout)
+	if req.Action != "command.wait" {
+		timeout = 5 * time.Second
+	}
+	c.commandDeadline(timeout)
+	if err := c.send(req); err != nil {
+		return CommandInfo{}, err
+	}
+	r, err := c.reply()
+	if err != nil {
+		return CommandInfo{}, fmt.Errorf("终端连接已断开，结果未知，请勿重跑命令: %w", err)
+	}
+	if r.Error != "" {
+		return CommandInfo{}, errors.New(r.Error)
+	}
+	if r.Command == nil || r.Command.CommandID == "" || r.Command.SessionID == "" {
+		return CommandInfo{}, errors.New("命令追踪响应格式错误")
+	}
+	return *r.Command, nil
 }
 
 // ReadSessionFor 读取绑定会话的终端快照。

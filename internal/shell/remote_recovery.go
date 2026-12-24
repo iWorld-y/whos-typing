@@ -54,6 +54,7 @@ func (s *Session) abandonRemoteRequests(old *remoteSession) {
 	}
 	for r := range s.unconfirmed {
 		if r.remoteBinding == old {
+			r.tracking.Unknown("已放弃等待，命令结果未知")
 			s.unknownHistory = true
 			delete(s.unconfirmed, r)
 		}

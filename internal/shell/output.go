@@ -350,13 +350,12 @@ func (s *Session) control(mark string) bool {
 		}
 		if r := s.active; r != nil && r.started {
 			s.captureOutput(r, nil, true)
-			r.finished = true
-			r.exitCode = code
+			r.complete(code)
 			s.confirmFinished(r)
 			s.startIdle()
 			time.AfterFunc(2*time.Second, func() { s.finishWithoutPrompt(r) })
 		} else if r := s.localOrphan; r != nil && r.started {
-			r.finished = true
+			r.complete(code)
 			s.confirmFinished(r)
 			s.startIdle()
 		}
@@ -564,8 +563,22 @@ func (s *Session) reportBlockedInput() {
 	}
 }
 
+// complete 以标记中的退出码结束追踪，提示符另行决定会话何时可接收新命令。
+func (r *request) complete(code int) {
+	r.finished = true
+	r.exitCode = code
+	r.tracking.Completed(code)
+}
+
 // finish 由持有 s.mu 的调用方调用。
 func (s *Session) finish(r *request, code int, err error) {
+	if err != nil && !r.finished {
+		if r.sent {
+			r.tracking.Unknown(err.Error())
+		} else {
+			r.tracking.Interrupted(err.Error())
+		}
+	}
 	_ = os.Remove(r.source)
 	if !r.abandoned {
 		_, seekErr := r.output.Seek(0, io.SeekStart)
