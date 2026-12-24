@@ -224,6 +224,9 @@ func (s *Session) idleReady() bool {
 
 // markUnknown 和 confirmFinished 由持有 s.mu 的调用方调用。
 func (s *Session) markUnknown(r *request) {
+	if r.identityProbe != nil {
+		return
+	}
 	if s.unconfirmed == nil {
 		s.unconfirmed = make(map[*request]struct{})
 	}
@@ -273,7 +276,7 @@ func (s *Session) SessionDiagnostic() control.Diagnostic {
 			state = "ready"
 		}
 	}
-	currentUnknown := len(s.unconfirmed) != 0 || (s.remote != nil && s.remote.orphan != nil && !s.remote.orphan.finished)
+	currentUnknown := len(s.unconfirmed) != 0 || (s.remote != nil && s.remote.orphan != nil && s.remote.orphan.identityProbe == nil && !s.remote.orphan.finished)
 	unknown := s.unknownHistory || currentUnknown
 	action := "none"
 	busy := s.queued != nil || s.active != nil
@@ -282,7 +285,8 @@ func (s *Session) SessionDiagnostic() control.Diagnostic {
 	} else if busy {
 		action = "等待当前命令完成"
 	}
-	return control.Diagnostic{Control: owner, Remote: state, Unknown: unknown, SuggestedAction: action, Available: true}
+	identity := s.sessionIdentityLocked()
+	return control.Diagnostic{Identity: &identity, Control: owner, Remote: state, Unknown: unknown, SuggestedAction: action, Available: true}
 }
 
 // CanShowRemoteRecovery 表示人类接管后可以申请恢复远端目标。

@@ -21,6 +21,8 @@ import (
 )
 
 type request struct {
+	verifiedRemote     bool
+	identityProbe      *remoteIdentityProbe
 	tracking           *control.Command
 	sent               bool
 	barrier            []byte
@@ -326,6 +328,9 @@ func (s *Session) onEnd() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closeTracking()
+	if s.remote != nil {
+		s.remote.clearIdentity()
+	}
 	s.invalidatePaste(errors.New("目标窗格已关闭"))
 	if s.remote != nil && s.remote.attaching {
 		s.failAttach(s.remote, errors.New("终端会话已结束，远端接入未完成"))

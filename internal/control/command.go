@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"whos-typing/internal/hostidentity"
 )
 
 const (
@@ -159,4 +161,25 @@ func (l *CommandLog) submit(starter commandStarter, req request) (*Command, Wait
 		return nil, nil, err
 	}
 	return c, wait, nil
+}
+
+// checkedCommandStarter 校验远端，且只在业务命令准入时登记记录。
+type checkedCommandStarter interface {
+	StartCheckedCommand(context.Context, string, string, bool, func() *Command) (WaitResult, error)
+}
+
+func (l *CommandLog) submitChecked(ctx context.Context, executor Executor, req request) (WaitResult, *Command, error) {
+	if err := hostidentity.ValidateExpected(req.ExpectHost); err != nil {
+		return nil, nil, err
+	}
+	starter, ok := executor.(checkedCommandStarter)
+	if !ok {
+		return nil, nil, hostidentity.Unknown("local").Check(req.ExpectHost)
+	}
+	var record *Command
+	wait, err := starter.StartCheckedCommand(ctx, req.Command, req.ExpectHost, req.Action == "command.submit", func() *Command {
+		record = l.Start(req.SessionID)
+		return record
+	})
+	return wait, record, err
 }

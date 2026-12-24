@@ -7,9 +7,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"whos-typing/internal/hostidentity"
 )
 
 type options struct {
+	expectHost                                                        string
 	action, session, command, commandID, direction, shell, tab, title string
 	timeout                                                           time.Duration
 	waitStable                                                        *time.Duration
@@ -29,6 +32,15 @@ func parseArgs(args []string) (options, error) {
 	}
 	for len(args) > 0 {
 		switch args[0] {
+		case "--expect-host":
+			if o.action != "" || o.expectHost != "" || len(args) < 2 {
+				return o, errors.New("--expect-host 仅可在执行命令时指定一次，且需要主机名或 IP")
+			}
+			if err := hostidentity.ValidateExpected(args[1]); err != nil {
+				return o, err
+			}
+			o.expectHost, args = args[1], args[2:]
+			continue
 		case "--async":
 			if o.async || o.action != "" {
 				return o, errors.New("--async 仅可在执行命令时指定一次")
@@ -98,6 +110,9 @@ func parseArgs(args []string) (options, error) {
 		}
 		o.action, o.command = "exec", args[0]
 		return o, nil
+	}
+	if o.expectHost != "" {
+		return o, errors.New("--expect-host 仅适用于执行命令")
 	}
 	if args[0] == "attach" {
 		o.action = "attach"

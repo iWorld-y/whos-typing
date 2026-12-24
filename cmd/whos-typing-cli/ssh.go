@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"whos-typing/internal/control"
+	"whos-typing/internal/hostidentity"
 	"whos-typing/internal/sshlink"
 )
 
@@ -17,8 +18,23 @@ func runSSH(args []string, out, errOut io.Writer) int {
 		}
 		config, args = args[1], args[2:]
 	}
+	expectHost := ""
+	if len(args) == 5 && args[0] == "run" && args[2] == "--expect-host" {
+		args = []string{"run", args[2], args[3], args[1], args[4]}
+	}
+	if len(args) >= 2 && args[0] == "run" && args[1] == "--expect-host" {
+		if len(args) != 5 {
+			fmt.Fprintln(errOut, "用法: ssh run --expect-host HOST TARGET '命令'")
+			return 2
+		}
+		expectHost, args = args[2], []string{"run", args[3], args[4]}
+		if err := hostidentity.ValidateExpected(expectHost); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 2
+		}
+	}
 	if len(args) < 2 || (args[0] == "run" && len(args) != 3) || (args[0] != "run" && len(args) != 2) {
-		fmt.Fprintln(errOut, "用法: ssh {connect|status|disconnect|open} TARGET 或 ssh run TARGET '命令'")
+		fmt.Fprintln(errOut, "用法: ssh {connect|status|disconnect|open} TARGET 或 ssh run [--expect-host HOST] TARGET '命令'")
 		return 2
 	}
 	switch args[0] {
@@ -51,7 +67,7 @@ func runSSH(args []string, out, errOut io.Writer) int {
 	case "disconnect":
 		err = link.Disconnect()
 	case "run":
-		code, err = link.Run(args[2], out, errOut)
+		code, err = link.RunExpected(args[2], expectHost, out, errOut)
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, err)

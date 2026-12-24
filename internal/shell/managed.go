@@ -22,6 +22,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"whos-typing/internal/control"
+	"whos-typing/internal/hostidentity"
 	"whos-typing/internal/sshlink"
 )
 
@@ -69,11 +70,13 @@ type ManagedSession struct {
 	bashExit            *int
 	sshExit             int
 
-	owner        ControlOwner
-	onControl    func(ControlOwner)
-	onState      func(bool)
-	titleContext TitleContext
-	onTitle      func()
+	owner         ControlOwner
+	onControl     func(ControlOwner)
+	onState       func(bool)
+	titleContext  TitleContext
+	identity      hostidentity.Identity
+	identityProbe *managedIdentityProbe
+	onTitle       func()
 
 	bashReady      bool // Agent 模式下 Bash 空闲，可接收命令
 	humanPrompt    bool // 人工模式下停在空提示符
@@ -308,6 +311,7 @@ func (s *ManagedSession) reader(syncToken string) {
 			if json.Unmarshal(payload, &info) == nil {
 				s.mu.Lock()
 				s.bashExit = info.Exit
+				s.identity = hostidentity.Unknown(managedIdentityChannel)
 				if info.Error != "" && s.startupErr == nil {
 					s.startupErr = errors.New(info.Error)
 				}
@@ -369,6 +373,18 @@ func (s *ManagedSession) status(line string) {
 	var displays []string
 	s.mu.Lock()
 	switch fields[0] {
+	case "IDENT":
+		if len(fields) == 6 {
+			i := decodeIdentity(managedIdentityChannel, fields[2], fields[3], fields[4], fields[5])
+			if fields[1] == "startup" {
+				s.identity = i
+			} else if p := s.identityProbe; p != nil && p.id == fields[1] {
+				select {
+				case p.result <- i:
+				default:
+				}
+			}
+		}
 	case "META":
 		if len(fields) == 4 {
 			user, ok1 := decodeManagedField(fields[1], 256)
@@ -480,6 +496,10 @@ func (s *ManagedSession) updateDirLocked(encoded string) {
 		value.Directory = dir
 		value.Unknown = false
 		s.setTitleContext(value)
+		if s.identity.Status != "" && s.identity.Status != "unknown" && s.identity.CWD != dir {
+			s.identity.CWD = hostidentity.Observe(managedIdentityChannel, "", "", "", dir).CWD
+			s.identity = s.identity.Cached()
+		}
 	}
 }
 
@@ -492,6 +512,7 @@ func (s *ManagedSession) ended(channelErr error) {
 		return
 	}
 	s.disconnected = true
+	s.identity = hostidentity.Unknown(managedIdentityChannel)
 	s.sshExit = 0
 	var exit *exec.ExitError
 	if errors.As(waitErr, &exit) {
@@ -566,6 +587,8 @@ func (s *ManagedSession) Write(p []byte) (int, error) {
 	s.pasteVersion++
 	if s.blocksHumanInput() {
 		if isInterrupt(p) {
+			s.abortIdentityProbeLocked()
+			s.armIdle()
 			s.sendKeyboardLocked([]byte{3})
 			return len(p), nil
 		}
@@ -609,7 +632,7 @@ func (s *ManagedSession) trackInputLocked(p []byte) {
 }
 
 func (s *ManagedSession) blocksHumanInput() bool {
-	return s.owner == ControlAgent
+	return s.owner == ControlAgent || s.identityProbe != nil
 }
 
 // Resize 把窗口尺寸同步到远端 PTY。
@@ -678,42 +701,54 @@ func (s *ManagedSession) Execute(ctx context.Context, command string) control.Re
 // StartCommand 完成准入并排队。异步受理后继续处理通知，无需保留输出文件。
 func (s *ManagedSession) StartCommand(command string, tracking *control.Command, async bool) (control.WaitResult, error) {
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, errors.New("终端会话已结束")
+	wait, err := s.startCommandLocked(command, tracking, async, nil)
+	s.mu.Unlock()
+	if err == nil {
+		s.display("\r\n[CLI] " + sanitizeCommandText(command) + "\r\n")
 	}
-	if s.disconnected {
-		s.mu.Unlock()
-		return nil, errors.New("受管会话连接已失效，请显式新建受管会话；命令未发送")
+	return wait, err
+}
+
+func (s *ManagedSession) checkCommandLocked(command string) error {
+	if s.closed {
+		return errors.New("终端会话已结束")
+	}
+	if s.disconnected || s.bashExit != nil {
+		return errors.New("受管会话连接已失效，请显式新建受管会话；命令未发送")
 	}
 	if s.owner == ControlHumanTakeover {
-		s.mu.Unlock()
-		return nil, errors.New("终端已由人类接管，请等待交还 Agent")
+		return errors.New("终端已由人类接管，请等待交还 Agent")
 	}
 	if command == "" {
-		s.mu.Unlock()
-		return nil, errors.New("命令不能为空")
+		return errors.New("命令不能为空")
 	}
 	if strings.IndexByte(command, 0) >= 0 {
-		s.mu.Unlock()
-		return nil, errors.New("远端命令不能包含 NUL 字节")
+		return errors.New("远端命令不能包含 NUL 字节")
 	}
 	idle := s.bashReady || (s.owner == ControlHuman && s.humanPrompt)
-	ready := idle && !s.dirty && s.pending == 0 && s.active == nil && s.paste == nil && len(s.unconfirmed) == 0
+	ready := idle && !s.dirty && s.pending == 0 && s.active == nil && s.identityProbe == nil && s.paste == nil && len(s.unconfirmed) == 0
 	if !ready {
 		unknown := len(s.unconfirmed) != 0
-		s.mu.Unlock()
 		if unknown {
-			return nil, errors.New("此前命令结果未知，请在目标窗格接管并等待完成通知")
+			return errors.New("此前命令结果未知，请在目标窗格接管并等待完成通知")
 		}
-		return nil, errors.New("终端尚未就绪或有人工输入、命令正在执行")
+		return errors.New("终端尚未就绪或有人工输入、命令正在执行")
+	}
+	return nil
+}
+
+func (s *ManagedSession) startCommandLocked(command string, tracking *control.Command, async bool, register func() *control.Command) (control.WaitResult, error) {
+	if err := s.checkCommandLocked(command); err != nil {
+		return nil, err
 	}
 	output, err := os.CreateTemp(s.dir, "output-")
 	if err != nil {
-		s.mu.Unlock()
 		return nil, fmt.Errorf("创建输出文件失败: %w", err)
 	}
 	s.nextID++
+	if register != nil {
+		tracking = register()
+	}
 	r := &managedRequest{tracking: tracking, abandoned: async, id: strconv.FormatUint(s.nextID, 10), command: command, output: output, done: make(chan struct{})}
 	if async {
 		_ = output.Close()
@@ -729,8 +764,6 @@ func (s *ManagedSession) StartCommand(command string, tracking *control.Command,
 		s.sendMessageLocked(map[string]any{"t": "release"}, r)
 	}
 	s.sendMessageLocked(map[string]any{"t": "exec", "id": r.id, "cmd": command}, r)
-	s.mu.Unlock()
-	s.display("\r\n[CLI] " + sanitizeCommandText(command) + "\r\n")
 	return func(ctx context.Context) control.Result { return s.waitCommand(ctx, r) }, nil
 }
 
@@ -833,6 +866,7 @@ func (s *ManagedSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.identity = hostidentity.Unknown(managedIdentityChannel)
 		for r := range s.unconfirmed {
 			r.tracking.Unknown("窗格已关闭，命令结果未知")
 		}

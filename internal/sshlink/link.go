@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
+
+	"whos-typing/internal/hostidentity"
 )
 
 var validTarget = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@:-]*$`)
@@ -112,11 +115,25 @@ func (l *Link) Connect() error {
 // Run 通过已建立的 socket 执行。ProxyCommand=false 阻止 socket 消失后的直连回退。
 // 命令交给远端 Shell，本机始终使用 exec 参数数组，不解析用户命令。
 func (l *Link) Run(command string, out, errOut io.Writer) (int, error) {
+	return l.RunExpected(command, "", out, errOut)
+}
+
+// RunExpected 在现有 SSH 连接的远端命令上下文内校验目标。
+func (l *Link) RunExpected(command, expectHost string, out, errOut io.Writer) (int, error) {
 	if command == "" {
 		return 2, errors.New("命令不能为空")
 	}
 	if !l.Connected() {
 		return 1, errors.New("连接不可用，请显式 connect；命令未发送")
+	}
+	if expectHost != "" {
+		if strings.IndexByte(command, 0) >= 0 {
+			return 2, errors.New("远端命令不能包含 NUL 字节")
+		}
+		if err := hostidentity.ValidateExpected(expectHost); err != nil {
+			return 2, err
+		}
+		command = hostidentity.GuardedCommand(expectHost, command)
 	}
 	args := append(l.base(), "-o", "ProxyCommand=false", "-o", "ProxyJump=none", "-T", l.Target, command)
 	cmd := exec.Command(l.SSH, args...)

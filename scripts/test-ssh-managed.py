@@ -27,7 +27,7 @@ if not LIFECYCLE:
     GUI_BIN, CLI_BIN = sys.argv[2:]
 
 
-def stop(proc: subprocess.Popen[bytes]) -> None:
+def stop(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
     """先请求子进程退出，超时后强制结束并限时回收。"""
     if proc.poll() is None:
         proc.terminate()
@@ -155,10 +155,9 @@ def wait_ready(
 
 
 def main() -> None:
-    base = pathlib.Path.cwd() / "output" if LIFECYCLE else None
-    if base:
-        base.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="wt-", dir=base) as tmp:
+    base = pathlib.Path.cwd() / "output"
+    base.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".wt-", dir=base) as tmp:
         d = pathlib.Path(tmp)
         for name in ("host", "client"):
             subprocess.run(
@@ -174,6 +173,7 @@ def main() -> None:
             f"PidFile {d}/pid\nAuthorizedKeysFile {d}/client.pub\n"
             "StrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n"
             f"UsePAM no\nAllowUsers {getpass.getuser()}\n"
+            f"SetEnv HOME={d} ZDOTDIR={d} BASH_ENV=/dev/null ENV=/dev/null\n"
         )
         key = (d / "host.pub").read_text().split()
         (d / "known_hosts").write_text(f"[127.0.0.1]:{port} {key[0]} {key[1]}\n")

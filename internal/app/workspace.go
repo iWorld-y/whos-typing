@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"whos-typing/internal/control"
+	"whos-typing/internal/hostidentity"
 )
 
 type pane struct {
@@ -311,6 +312,9 @@ func (w *workspace) SupportsSessionPaste() bool { return true }
 // SupportsAttachDiagnostics 声明窗口支持目标窗格的稳定等待和接入诊断。
 func (w *workspace) SupportsAttachDiagnostics() bool { return true }
 
+// SupportsHostIdentity 声明窗口支持会话快照和执行前校验。
+func (w *workspace) SupportsHostIdentity() bool { return true }
+
 func (w *workspace) Execute(context.Context, string) control.Result {
 	return control.Result{Err: errors.New("必须先解析会话")}
 }
@@ -348,7 +352,11 @@ func (p *pane) info(tabTitle string) control.SessionInfo {
 	if manager, ok := p.target.(control.ControlManager); ok {
 		owner = manager.ControlStatus()
 	}
-	return control.SessionInfo{SessionID: p.id, TabID: p.tabID, TabTitle: tabTitle, Title: title, Control: owner}
+	identity := hostidentity.Unknown("local")
+	if provider, ok := p.target.(interface{ SessionIdentity() hostidentity.Identity }); ok {
+		identity = provider.SessionIdentity().Cached()
+	}
+	return control.SessionInfo{Identity: &identity, SessionID: p.id, TabID: p.tabID, TabTitle: tabTitle, Title: title, Control: owner}
 }
 
 func (w *workspace) ListSessions() (control.SessionList, error) {

@@ -60,6 +60,7 @@ func (s *Session) abandonRemoteRequests(old *remoteSession) {
 		}
 	}
 	old.orphan = nil
+	old.clearIdentity()
 }
 
 // remoteCleanup 只移除本窗口先前安装的钩子，保留用户原有提示符命令。
@@ -71,6 +72,7 @@ func remoteCleanup(tokens []string) string {
 		fmt.Fprintf(&script, `if [[ "$(trap -p EXIT)" == *%[1]s* ]]; then if [[ -n "${%[2]s}" ]]; then eval "${%[2]s}"; else trap - EXIT; fi; fi; unset %[2]s __wt_exit_pid_%[3]s __wt_exit_pid_%[3]s_sub __wt_exit_code_%[3]s __wt_exit_status_%[3]s; `, exitHook, exitTrap, token)
 		index := "__wt_cleanup_" + token
 		fmt.Fprintf(&script, `for %[1]s in "${!PROMPT_COMMAND[@]}"; do if [[ "${PROMPT_COMMAND[$%[1]s]}" == %[2]s ]]; then unset 'PROMPT_COMMAND[%[1]s]'; else PROMPT_COMMAND[$%[1]s]="${PROMPT_COMMAND[$%[1]s]//$'\n'%[2]s/}"; fi; done; unset %[1]s; `, index, prompt)
+		fmt.Fprintf(&script, "unset -f __wt_ident_%s; unset __wt_ips_%s; ", token, token)
 		fmt.Fprintf(&script, `PS1=${PS1//'\[$(%s)\]'/}; unset -f %s %s __wt_begin_%s __wt_restore_%s __wt_end_%s; unset __wt_generation_%s __wt_previous_%s __wt_data_%s; `, emit, prompt, emit, token, token, token, token, token, token)
 	}
 	return script.String()

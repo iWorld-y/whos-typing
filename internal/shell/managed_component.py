@@ -24,7 +24,16 @@ trap ':' INT
 PS1='wt$ '
 __wt_enc() { printf '%s' "$1" | base64 | tr -d '\n'; }
 __wt_pwd() { __wt_enc "$PWD"; }
-printf 'META %s %s %s\n' "$(__wt_enc "${USER:-$(id -un)}")" "$(__wt_enc "$(hostname)")" "$(__wt_pwd)" >&4
+__wt_identity() {
+  local u h d ips
+  u=$(__wt_enc "$(command id -un 2>/dev/null)")
+  h=$(__wt_enc "$({{WT_HOST}})")
+  d=$(__wt_pwd)
+  ips=$(__wt_enc "$({{WT_IPS}})")
+  printf 'IDENT %s %s %s %s %s\n' "$1" "${u:--}" "${h:--}" "${d:--}" "${ips:--}" >&4
+  if [ "$1" = startup ]; then printf 'META %s %s %s\n' "${u:--}" "${h:--}" "${d:--}" >&4; fi
+}
+__wt_identity startup
 printf 'READY %s\n' "$(__wt_pwd)" >&4
 __wt_mode=agent
 while :; do
@@ -38,9 +47,11 @@ while :; do
       if [ "$__wt_rs" -eq 0 ]; then break; fi
       # bash 3.2 超时返回 1，4+ 返回 >128；都继续轮询。
       # 终端失效时由组件负责终止 Bash。
-      if IFS= read -r -u 3 -t 1 __wt_req && [ "$__wt_req" = R ]; then
-        __wt_mode=agent
-        break
+      if IFS= read -r -u 3 -t 1 __wt_req; then
+        case "$__wt_req" in
+          R) __wt_mode=agent; break ;;
+          V\ *) __wt_identity "${__wt_req#V }" 2>/dev/null || printf 'IDENT %s - - - -\n' "${__wt_req#V }" >&4 ;;
+        esac
       fi
     done
     if [ "$__wt_mode" = agent ]; then
@@ -58,6 +69,7 @@ while :; do
     if [ "$__wt_rs" -ne 0 ]; then exit 0; fi
     case "$__wt_req" in
       H) __wt_mode=human ;;
+      V\ *) __wt_identity "${__wt_req#V }" 2>/dev/null || printf 'IDENT %s - - - -\n' "${__wt_req#V }" >&4 ;;
       E\ *)
         __wt_rest=${__wt_req#E }
         __wt_id=${__wt_rest%% *}
@@ -112,7 +124,9 @@ def main() -> None:
         env["WT_MANAGED"] = "1"
         env.pop("BASH_ENV", None)
         env.pop("PROMPT_COMMAND", None)
-        os.execvpe("bash", ["bash", "--noprofile", "--norc", "-c", DRIVER], env)
+        driver = DRIVER.replace("{{WT_HOST}}", "command hostname 2>/dev/null")
+        driver = driver.replace("{{WT_IPS}}", ":")
+        os.execvpe("bash", ["bash", "--noprofile", "--norc", "-c", driver], env)
         os._exit(127)
     os.close(cmd_r)
     os.close(st_w)
@@ -211,6 +225,8 @@ def main() -> None:
                             msg["id"], escape_command(msg["cmd"])
                         )
                         os.write(cmd_w, payload.encode())
+                    elif kind == "verify":
+                        os.write(cmd_w, f"V {msg['id']}\n".encode())
                     elif kind == "human":
                         os.write(cmd_w, b"H\n")
                     elif kind == "keyboard":

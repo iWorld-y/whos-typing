@@ -15,9 +15,12 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"whos-typing/internal/hostidentity"
 )
 
 type request struct {
+	ExpectHost string `json:"expect_host,omitempty"`
 	CommandID  string `json:"command_id,omitempty"`
 	Command    string `json:"command"`
 	Text       string `json:"text,omitempty"`
@@ -35,6 +38,7 @@ type request struct {
 }
 
 type response struct {
+	HostIdentity      bool              `json:"host_identity,omitempty"`
 	CommandTracking   bool              `json:"command_tracking,omitempty"`
 	Command           *CommandInfo      `json:"command,omitempty"`
 	ExitCode          int               `json:"exit_code"`
@@ -91,11 +95,13 @@ type ControlManager interface {
 
 // Diagnostic 描述只读终端状态，Available 为 false 表示旧窗口未提供诊断。
 type Diagnostic struct {
-	Control         string `json:"control"`
-	Remote          string `json:"remote"`
-	Unknown         bool   `json:"unknown_result"`
-	SuggestedAction string `json:"suggested_action"`
-	Available       bool   `json:"diagnostics_available"`
+	SessionID       string                 `json:"session_id,omitempty"`
+	Identity        *hostidentity.Identity `json:"identity,omitempty"`
+	Control         string                 `json:"control"`
+	Remote          string                 `json:"remote"`
+	Unknown         bool                   `json:"unknown_result"`
+	SuggestedAction string                 `json:"suggested_action"`
+	Available       bool                   `json:"diagnostics_available"`
 }
 
 type diagnosticProvider interface{ SessionDiagnostic() Diagnostic }
@@ -227,6 +233,8 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 	pasteCapability, _ := executor.(pasteWorkspace)
 	managedCapability, _ := executor.(managedWorkspace)
 	attachCapability, _ := executor.(attachDiagnosticsWorkspace)
+	identityCapability, _ := executor.(interface{ SupportsHostIdentity() bool })
+	hostIdentity := identityCapability != nil && identityCapability.SupportsHostIdentity()
 	boundID := req.SessionID
 	negotiated := req.Action == "hello"
 	if negotiated {
@@ -234,7 +242,7 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 			_ = json.NewEncoder(conn).Encode(response{Error: "窗口不支持多会话"})
 			return
 		}
-		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil, AttachDiagnostics: attachCapability != nil && attachCapability.SupportsAttachDiagnostics()}); err != nil {
+		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, HostIdentity: hostIdentity, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil, AttachDiagnostics: attachCapability != nil && attachCapability.SupportsAttachDiagnostics()}); err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -270,6 +278,10 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 	}
 	tracked := req.Action == "command.exec" || req.Action == "command.submit"
 	query := req.Action == "command.wait" || req.Action == "command.status"
+	if req.ExpectHost != "" && (!negotiated || !hostIdentity || !tracked) {
+		_ = json.NewEncoder(conn).Encode(response{Error: "窗口不支持执行前主机校验，请升级 Who's Typing 窗口"})
+		return
+	}
 	if tracked || query {
 		if !negotiated || req.Timeout < 0 {
 			_ = json.NewEncoder(conn).Encode(response{Error: "命令追踪请求格式错误"})
@@ -378,7 +390,12 @@ bound:
 			if provider, ok := executor.(diagnosticProvider); ok {
 				d := provider.SessionDiagnostic()
 				reply.Control = d.Control
+				d.SessionID = boundID
 				reply.Diagnostic = &d
+			}
+			if hostIdentity && reply.Diagnostic == nil {
+				i := hostidentity.Unknown("local")
+				reply.Diagnostic = &Diagnostic{SessionID: boundID, Control: reply.Control, Identity: &i}
 			}
 		}
 		_ = json.NewEncoder(conn).Encode(reply)
@@ -404,9 +421,13 @@ bound:
 	var result Result
 	var record *Command
 	starter, ok := executor.(commandStarter)
-	if tracked && ok {
+	if tracked && (ok || req.ExpectHost != "") {
 		var wait WaitResult
-		record, wait, err = s.commands.submit(starter, req)
+		if req.ExpectHost != "" {
+			wait, record, err = s.commands.submitChecked(ctx, executor, req)
+		} else {
+			record, wait, err = s.commands.submit(starter, req)
+		}
 		if err != nil {
 			_ = json.NewEncoder(conn).Encode(response{Error: err.Error()})
 			return
