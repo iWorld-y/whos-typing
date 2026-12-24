@@ -36,7 +36,20 @@ whos-typing-cli --session "$SESSION_ID" --timeout 30s 'sleep 60'
 - `session read` 是只读的，可在命令运行时使用，也不需要远端接入。它返回屏幕和保留的滚动历史末尾最多 10000 个 Unicode 码点；末尾重复行可能被合并，全屏程序的屏外内容不可见。不要把快照当作完整历史。
 - 将整个 Shell 命令作为一个参数传给 CLI，按调用方 Shell 的规则安全引用，避免变量等在调用方提前展开。命令在绑定的 Shell 中执行；本地支持 fish、zsh 和 bash。输出合并了标准输出与标准错误，可能包含终端控制序列；完成时退出码反映命令结果。CLI 自身错误也会返回非零状态，应结合错误信息判断。
 - 执行前确认会话和目标符合用户意图，尤其是远端目标。Shell 正忙或有未提交的人工输入时 CLI 会拒绝执行；不要绕过保护直接向 PTY 写入。需要向前台程序发送已有授权的文本时，使用独立的粘贴入口。
-- 超时或连接断开不代表命令已停止，结果可能未知；不要自动重试。请用户在 GUI 确认状态，必要时由用户按 Ctrl+C，再决定如何继续。
+- 超时或连接断开不代表命令已停止。优先按原命令 ID 追踪，不要自动重试。无法确认时请用户在 GUI 核对。
+
+## 按命令 ID 追踪
+
+异步执行用 `whos-typing-cli --session "$SESSION_ID" --async --json '命令'`，受理后保存 `command_id` 和实际 `session_id`。同步执行可指定 `--timeout 30s`，等待超时时从标准错误取回 `command_id`。旧窗口未提供 ID 时不要重跑。
+
+```sh
+whos-typing-cli command status "$COMMAND_ID" --json
+whos-typing-cli command wait "$COMMAND_ID" --timeout 30s --json
+```
+
+两者只查元数据，不带输出，也不获取控制权。`wait_timeout: true` 表示本次等待超时，可重新等待同一 ID。`running` 表示已受理且尚未确认结束。`completed` 才能读原退出码，`wait` 此时也返回该退出码。等待超时、`interrupted`（确认取消未发送）或 `unknown`（结果未知）时 `wait` 返回 1，请检查 JSON 区分。不要把会话恢复就绪当作命令成功。
+
+受管 SSH 依靠独立的 `DONE` 通知。本地 Shell 和传统远端 Bash 依赖钩子标记，只能尽力追踪。断线、接入失效或人工恢复放弃等待时，缺少完成通知的已发送命令结果未知。记录只存在窗口进程内，保留运行中和最近 256 条终态记录，关闭单个窗格仍可查询。窗口重启或记录淘汰后 ID 失效，请人工核对。
 
 ## 向前台程序粘贴文本
 

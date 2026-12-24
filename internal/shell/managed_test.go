@@ -19,6 +19,8 @@ import (
 
 func managedLink(t *testing.T, body string) (string, *sshlink.Link) {
 	t.Helper()
+	// 每个用例独占临时目录、进程和 PTY，避免多次等待 Bash 切换控制权耗尽整包时限。
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("需要 python3 运行远端组件")
 	}
@@ -210,7 +212,16 @@ func TestManagedTimeoutUnknownThenConfirmed(t *testing.T) {
 	s := newManagedFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	result := s.Execute(ctx, "sleep 1")
+	var log control.CommandLog
+	record := log.Start("managed")
+	wait, err := s.StartCommand("sleep 1; (exit 7)", record, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := wait(ctx)
+	if record.Status().State != "running" {
+		t.Fatal(record.Status())
+	}
 	if result.Err == nil || !strings.Contains(result.Err.Error(), "结果未知") {
 		t.Fatalf("超时应报告结果未知: %v", result.Err)
 	}
@@ -221,6 +232,9 @@ func TestManagedTimeoutUnknownThenConfirmed(t *testing.T) {
 		t.Fatal("未知期间不应接受新命令")
 	}
 	managedWait(t, s, func() bool { return len(s.unconfirmed) == 0 })
+	if info := record.Status(); info.State != "completed" || info.ExitCode == nil || *info.ExitCode != 7 {
+		t.Fatal(info)
+	}
 	if _, code := managedRun(t, s, "true"); code != 0 {
 		t.Fatalf("迟到完成通知后应恢复执行: %d", code)
 	}
@@ -252,7 +266,18 @@ func TestManagedDisconnectUnknown(t *testing.T) {
 
 func TestManagedBashSelfExit(t *testing.T) {
 	s := newManagedFixture(t)
-	result := s.Execute(context.Background(), "exit 5")
+	var log control.CommandLog
+	record := log.Start("managed")
+	wait, err := s.StartCommand("exit 5", record, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	result := wait(ctx)
+	if info := record.Status(); info.State != "unknown" || info.ExitCode != nil {
+		t.Fatal(info)
+	}
 	if result.Err == nil || !strings.Contains(result.Err.Error(), "未知") {
 		t.Fatalf("Bash 自身退出应报告结果未知: %v", result.Err)
 	}
@@ -266,6 +291,7 @@ func TestManagedBashSelfExit(t *testing.T) {
 }
 
 func TestManagedSessionsIndependent(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("需要 python3 运行远端组件")
 	}

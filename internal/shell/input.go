@@ -94,49 +94,58 @@ func (s *Session) OnPaste() bool {
 
 // Execute 在当前 Shell 中执行命令，并等待完成或会话结束。
 func (s *Session) Execute(ctx context.Context, command string) control.Result {
+	wait, err := s.StartCommand(command, nil, false)
+	if err != nil {
+		return control.Result{Err: err}
+	}
+	return wait(ctx)
+}
+
+// StartCommand 完成准入并排队。异步受理后继续处理通知，无需保留输出文件。
+func (s *Session) StartCommand(command string, tracking *control.Command, async bool) (control.WaitResult, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("终端会话已结束")}
+		return nil, errors.New("终端会话已结束")
 	}
 	if s.owner == ControlHumanTakeover {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("终端已由人类接管，请等待交还 Agent")}
+		return nil, errors.New("终端已由人类接管，请等待交还 Agent")
 	}
 	remote := s.remote != nil && !s.remote.attaching
 	if s.remote != nil && s.remote.attaching {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("远端接入尚未完成")}
+		return nil, errors.New("远端接入尚未完成")
 	}
 	if !remote && !s.supported() {
 		s.mu.Unlock()
-		return control.Result{Err: fmt.Errorf("当前 Shell %q 不支持 CLI 执行", s.kind)}
+		return nil, fmt.Errorf("当前 Shell %q 不支持 CLI 执行", s.kind)
 	}
 	ready := s.ready && !s.dirty && s.pending == 0
 	if remote {
 		ready = s.remote.ready && len(s.remote.idleOutput) == 0 && !s.remote.dirty && s.remote.pending == 0 && s.remote.orphan == nil
 		if strings.IndexByte(command, 0) >= 0 {
 			s.mu.Unlock()
-			return control.Result{Err: errors.New("远端命令不能包含 NUL 字节")}
+			return nil, errors.New("远端命令不能包含 NUL 字节")
 		}
 	}
 	if s.send == nil || !ready || s.queued != nil || s.active != nil || s.paste != nil {
 		unknown := remote && (s.remote.orphan != nil || len(s.unconfirmed) != 0)
 		s.mu.Unlock()
 		if unknown {
-			return control.Result{Err: errors.New("远端命令结果未知，请接管后使用恢复远端接入")}
+			return nil, errors.New("远端命令结果未知，请接管后使用恢复远端接入")
 		}
 		if remote {
-			return control.Result{Err: errors.New("远端 Shell 尚未就绪，请完成当前输入或等待当前命令；若接入失效，请接管后使用恢复远端接入")}
+			return nil, errors.New("远端 Shell 尚未就绪，请完成当前输入或等待当前命令；若接入失效，请接管后使用恢复远端接入")
 		}
-		return control.Result{Err: errors.New("终端尚未就绪或有人工输入、命令正在执行")}
+		return nil, errors.New("终端尚未就绪或有人工输入、命令正在执行")
 	}
 	sourceName := ""
 	if !remote {
 		source, err := os.CreateTemp(s.dir, "command-")
 		if err != nil {
 			s.mu.Unlock()
-			return control.Result{Err: fmt.Errorf("创建命令文件失败: %w", err)}
+			return nil, fmt.Errorf("创建命令文件失败: %w", err)
 		}
 		sourceName = source.Name()
 		_, writeErr := io.WriteString(source, command)
@@ -144,25 +153,33 @@ func (s *Session) Execute(ctx context.Context, command string) control.Result {
 		if err := errors.Join(writeErr, closeErr); err != nil {
 			_ = os.Remove(sourceName)
 			s.mu.Unlock()
-			return control.Result{Err: fmt.Errorf("写入命令失败: %w", err)}
+			return nil, fmt.Errorf("写入命令失败: %w", err)
 		}
 	}
 	output, err := os.CreateTemp(s.dir, "output-")
 	if err != nil {
 		_ = os.Remove(sourceName)
 		s.mu.Unlock()
-		return control.Result{Err: fmt.Errorf("创建输出文件失败: %w", err)}
+		return nil, fmt.Errorf("创建输出文件失败: %w", err)
 	}
-	r := &request{command: command, source: sourceName, output: output, done: make(chan struct{}), remote: remote, humanBefore: s.owner == ControlHuman}
+	r := &request{tracking: tracking, abandoned: async, command: command, source: sourceName, output: output, done: make(chan struct{}), remote: remote, humanBefore: s.owner == ControlHuman}
 	if remote {
 		r.remoteBinding = s.remote
 	}
 	r.barrier = []byte("\x00WT-REQUEST:" + s.token + ":" + filepath.Base(output.Name()))
+	if async {
+		_ = output.Close()
+		_ = os.Remove(output.Name())
+	}
 	s.queued = r
 	s.stopIdle()
 	s.setControl(ControlAgent)
 	s.send(r.barrier)
 	s.mu.Unlock()
+	return func(ctx context.Context) control.Result { return s.waitCommand(ctx, r) }, nil
+}
+
+func (s *Session) waitCommand(ctx context.Context, r *request) control.Result {
 	select {
 	case <-r.done:
 		return r.result
@@ -181,8 +198,14 @@ func (s *Session) Execute(ctx context.Context, command string) control.Result {
 		}
 		if s.queued == r {
 			s.queued = nil
+			r.tracking.Interrupted("排队已取消，命令未发送")
 			_ = os.Remove(r.source)
 			s.restoreQueuedControl(r)
+		}
+		if s.active == r && len(r.inject) > 0 && !r.injecting {
+			s.active = nil
+			s.state(false)
+			r.tracking.Interrupted("排队已取消，远端命令未发送")
 		}
 		if s.active == r && !r.finished {
 			s.markUnknown(r)
@@ -389,6 +412,7 @@ func (s *Session) writePTY(p []byte) (int, error) {
 
 // writeAgentPTY 允许接管或取消唤醒阻塞的 Agent 写入。
 func (s *Session) writeAgentPTY(r *request, p []byte) (int, error) {
+	r.sent = true
 	r.injecting = true
 	s.mu.Unlock()
 	s.writeMu.Lock()

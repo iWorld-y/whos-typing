@@ -18,6 +18,7 @@ import (
 )
 
 type request struct {
+	CommandID string `json:"command_id,omitempty"`
 	Command   string `json:"command"`
 	Text      string `json:"text,omitempty"`
 	Action    string `json:"action,omitempty"`
@@ -33,20 +34,22 @@ type request struct {
 }
 
 type response struct {
-	ExitCode     int             `json:"exit_code"`
-	Error        string          `json:"error,omitempty"`
-	Size         int64           `json:"size"`
-	Phase        string          `json:"phase,omitempty"`
-	Script       string          `json:"script,omitempty"`
-	Control      string          `json:"control,omitempty"`
-	Diagnostic   *Diagnostic     `json:"diagnostic,omitempty"`
-	Version      int             `json:"version,omitempty"`
-	MultiSession bool            `json:"multi_session,omitempty"`
-	SessionPaste bool            `json:"session_paste,omitempty"`
-	ManagedSSH   bool            `json:"managed_ssh,omitempty"`
-	List         *SessionList    `json:"list,omitempty"`
-	Current      *CurrentSession `json:"current,omitempty"`
-	Created      *CreatedSession `json:"created,omitempty"`
+	CommandTracking bool            `json:"command_tracking,omitempty"`
+	Command         *CommandInfo    `json:"command,omitempty"`
+	ExitCode        int             `json:"exit_code"`
+	Error           string          `json:"error,omitempty"`
+	Size            int64           `json:"size"`
+	Phase           string          `json:"phase,omitempty"`
+	Script          string          `json:"script,omitempty"`
+	Control         string          `json:"control,omitempty"`
+	Diagnostic      *Diagnostic     `json:"diagnostic,omitempty"`
+	Version         int             `json:"version,omitempty"`
+	MultiSession    bool            `json:"multi_session,omitempty"`
+	SessionPaste    bool            `json:"session_paste,omitempty"`
+	ManagedSSH      bool            `json:"managed_ssh,omitempty"`
+	List            *SessionList    `json:"list,omitempty"`
+	Current         *CurrentSession `json:"current,omitempty"`
+	Created         *CreatedSession `json:"created,omitempty"`
 }
 
 // Result 包含终端原始输出、退出码及无法完成时的错误。
@@ -100,6 +103,7 @@ type managedWorkspace interface {
 
 // Server 管理当前用户的 Unix socket 和相关连接。
 type Server struct {
+	commands CommandLog
 	dir      string
 	listener *net.UnixListener
 	lock     *os.File
@@ -193,12 +197,12 @@ func (s *Server) Serve(executor Executor) {
 				delete(s.conns, conn)
 				s.mu.Unlock()
 			}()
-			handle(conn, executor)
+			s.handle(conn, executor)
 		}()
 	}
 }
 
-func handle(conn *net.UnixConn, executor Executor) {
+func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	r := bufio.NewReader(conn)
 	line, err := r.ReadBytes('\n')
@@ -224,7 +228,7 @@ func handle(conn *net.UnixConn, executor Executor) {
 			_ = json.NewEncoder(conn).Encode(response{Error: "窗口不支持多会话"})
 			return
 		}
-		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil}); err != nil {
+		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil}); err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -257,6 +261,21 @@ func handle(conn *net.UnixConn, executor Executor) {
 		}
 		_ = json.NewEncoder(conn).Encode(reply)
 		return
+	}
+	tracked := req.Action == "command.exec" || req.Action == "command.submit"
+	query := req.Action == "command.wait" || req.Action == "command.status"
+	if tracked || query {
+		if !negotiated || req.Timeout < 0 {
+			_ = json.NewEncoder(conn).Encode(response{Error: "命令追踪请求格式错误"})
+			return
+		}
+		if req.Timeout == 0 {
+			req.Timeout = int64(defaultCommandWait)
+		}
+		_ = conn.SetDeadline(time.Now().Add(time.Duration(req.Timeout)).Add(10 * time.Second))
+		if query {
+			goto bound
+		}
 	}
 	if hasWorkspace {
 		reply := response{}
@@ -309,6 +328,7 @@ func handle(conn *net.UnixConn, executor Executor) {
 					reply.Error = err.Error()
 				}
 			default:
+				req.SessionID = id
 				executor = target
 				goto bound
 			}
@@ -385,7 +405,7 @@ bound:
 		_ = json.NewEncoder(conn).Encode(reply)
 		return
 	}
-	if req.Action != "" || req.Timeout < 0 {
+	if (req.Action != "" && !tracked && !query) || req.Timeout < 0 {
 		_ = json.NewEncoder(conn).Encode(response{Error: "命令请求格式错误"})
 		return
 	}
@@ -394,7 +414,34 @@ bound:
 		ctx, stop = context.WithTimeout(ctx, time.Duration(req.Timeout))
 		defer stop()
 	}
-	result := executor.Execute(ctx, req.Command)
+	if query {
+		_ = json.NewEncoder(conn).Encode(s.commands.query(ctx, workspace, req))
+		return
+	}
+	var result Result
+	var record *Command
+	starter, ok := executor.(commandStarter)
+	if tracked && ok {
+		var wait WaitResult
+		record, wait, err = s.commands.submit(starter, req)
+		if err != nil {
+			_ = json.NewEncoder(conn).Encode(response{Error: err.Error()})
+			return
+		}
+		info := record.Status()
+		if err := json.NewEncoder(conn).Encode(response{Phase: "accepted", Command: &info}); err != nil {
+			cancel()
+		}
+		if req.Action == "command.submit" {
+			return
+		}
+		result = wait(ctx)
+	} else if req.Action == "command.submit" {
+		_ = json.NewEncoder(conn).Encode(response{Error: "目标会话不支持异步执行"})
+		return
+	} else {
+		result = executor.Execute(ctx, req.Command)
+	}
 	if result.Output != nil {
 		defer os.Remove(result.Output.Name())
 		defer result.Output.Close()
@@ -405,6 +452,16 @@ bound:
 	reply := response{ExitCode: result.ExitCode}
 	if result.Err != nil {
 		reply.Error = result.Err.Error()
+	}
+	if record != nil {
+		info := record.Status()
+		if ctx.Err() == context.DeadlineExceeded && result.Err != nil {
+			info.timeout()
+			if info.State == "running" {
+				reply.Error = info.Message
+			}
+		}
+		reply.Command = &info
 	}
 	if result.Output != nil {
 		info, err := result.Output.Stat()

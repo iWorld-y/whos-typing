@@ -27,6 +27,7 @@ import (
 
 // managedRequest 是一次 CLI 执行；id 用于把完成通知关联到本次请求。
 type managedRequest struct {
+	tracking  *control.Command
 	id        string
 	command   string
 	output    *os.File
@@ -410,6 +411,7 @@ func (s *ManagedSession) status(line string) {
 			s.state(false)
 			s.bashReady = true
 			displays = append(displays, fmt.Sprintf("\r\n[CLI 完成，退出码 %d]\r\n", code))
+			r.tracking.Completed(code)
 			s.finish(r, code, r.err)
 			if s.owner == ControlHumanTakeover {
 				s.bashReady = false
@@ -421,6 +423,7 @@ func (s *ManagedSession) status(line string) {
 			for r := range s.unconfirmed {
 				if r.id == fields[1] {
 					delete(s.unconfirmed, r)
+					r.tracking.Completed(code)
 					displays = append(displays, fmt.Sprintf("\r\n[CLI 完成，退出码 %d（等待已超时）]\r\n", code))
 					// 迟到的完成通知同样恢复会话就绪；人工接管时交回输入归属。
 					if s.active == nil {
@@ -520,6 +523,7 @@ func (s *ManagedSession) ended(channelErr error) {
 	}
 	s.unknownOnDisconnect = s.unknownOnDisconnect || len(s.unconfirmed) != 0
 	for r := range s.unconfirmed {
+		r.tracking.Unknown(reason)
 		delete(s.unconfirmed, r)
 	}
 	s.bashReady = false
@@ -664,26 +668,35 @@ func (s *ManagedSession) OnPaste() bool {
 
 // Execute 在受管 Bash 就绪时提交命令，并等待完成通知或等待结束。
 func (s *ManagedSession) Execute(ctx context.Context, command string) control.Result {
+	wait, err := s.StartCommand(command, nil, false)
+	if err != nil {
+		return control.Result{Err: err}
+	}
+	return wait(ctx)
+}
+
+// StartCommand 完成准入并排队。异步受理后继续处理通知，无需保留输出文件。
+func (s *ManagedSession) StartCommand(command string, tracking *control.Command, async bool) (control.WaitResult, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("终端会话已结束")}
+		return nil, errors.New("终端会话已结束")
 	}
 	if s.disconnected {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("受管会话连接已失效，请显式新建受管会话；命令未发送")}
+		return nil, errors.New("受管会话连接已失效，请显式新建受管会话；命令未发送")
 	}
 	if s.owner == ControlHumanTakeover {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("终端已由人类接管，请等待交还 Agent")}
+		return nil, errors.New("终端已由人类接管，请等待交还 Agent")
 	}
 	if command == "" {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("命令不能为空")}
+		return nil, errors.New("命令不能为空")
 	}
 	if strings.IndexByte(command, 0) >= 0 {
 		s.mu.Unlock()
-		return control.Result{Err: errors.New("远端命令不能包含 NUL 字节")}
+		return nil, errors.New("远端命令不能包含 NUL 字节")
 	}
 	idle := s.bashReady || (s.owner == ControlHuman && s.humanPrompt)
 	ready := idle && !s.dirty && s.pending == 0 && s.active == nil && s.paste == nil && len(s.unconfirmed) == 0
@@ -691,17 +704,21 @@ func (s *ManagedSession) Execute(ctx context.Context, command string) control.Re
 		unknown := len(s.unconfirmed) != 0
 		s.mu.Unlock()
 		if unknown {
-			return control.Result{Err: errors.New("此前命令结果未知，请在目标窗格接管并等待完成通知")}
+			return nil, errors.New("此前命令结果未知，请在目标窗格接管并等待完成通知")
 		}
-		return control.Result{Err: errors.New("终端尚未就绪或有人工输入、命令正在执行")}
+		return nil, errors.New("终端尚未就绪或有人工输入、命令正在执行")
 	}
 	output, err := os.CreateTemp(s.dir, "output-")
 	if err != nil {
 		s.mu.Unlock()
-		return control.Result{Err: fmt.Errorf("创建输出文件失败: %w", err)}
+		return nil, fmt.Errorf("创建输出文件失败: %w", err)
 	}
 	s.nextID++
-	r := &managedRequest{id: strconv.FormatUint(s.nextID, 10), command: command, output: output, done: make(chan struct{})}
+	r := &managedRequest{tracking: tracking, abandoned: async, id: strconv.FormatUint(s.nextID, 10), command: command, output: output, done: make(chan struct{})}
+	if async {
+		_ = output.Close()
+		_ = os.Remove(output.Name())
+	}
 	s.active = r
 	fromHuman := s.humanPrompt
 	s.bashReady = false
@@ -714,6 +731,10 @@ func (s *ManagedSession) Execute(ctx context.Context, command string) control.Re
 	s.sendMessageLocked(map[string]any{"t": "exec", "id": r.id, "cmd": command}, r)
 	s.mu.Unlock()
 	s.display("\r\n[CLI] " + sanitizeCommandText(command) + "\r\n")
+	return func(ctx context.Context) control.Result { return s.waitCommand(ctx, r) }, nil
+}
+
+func (s *ManagedSession) waitCommand(ctx context.Context, r *managedRequest) control.Result {
 	select {
 	case <-r.done:
 		return r.result
@@ -791,6 +812,13 @@ func (s *ManagedSession) finish(r *managedRequest, code int, err error) {
 		return
 	default:
 	}
+	if err != nil {
+		if !r.sent {
+			r.tracking.Interrupted(err.Error())
+		} else {
+			r.tracking.Unknown(err.Error())
+		}
+	}
 	if !r.abandoned {
 		_, seekErr := r.output.Seek(0, io.SeekStart)
 		r.result = control.Result{Output: r.output, ExitCode: code, Err: errors.Join(err, seekErr)}
@@ -804,6 +832,9 @@ func (s *ManagedSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		for r := range s.unconfirmed {
+			r.tracking.Unknown("窗格已关闭，命令结果未知")
+		}
 		s.stopIdle()
 		kept := s.out[:0]
 		for _, m := range s.out {

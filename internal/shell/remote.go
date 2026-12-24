@@ -482,6 +482,9 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 			return false
 		}
 		remote.ready = false
+		if r := remote.orphan; r != nil {
+			r.tracking.Unknown("远端接入已失效，命令结果未知")
+		}
 		if r := s.active; r != nil && r.remoteBinding == remote {
 			s.captureOutput(r, nil, true)
 			s.active = nil
@@ -514,6 +517,12 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 			s.failAttach(remote, errors.New("目标不是可交互的 Bash，或 promptvars 已关闭，或 PS1、PROMPT_COMMAND 不可修改"))
 		} else {
 			remote.prompt = ""
+			if r := remote.orphan; r != nil {
+				r.tracking.Unknown("远端钩子已失效，命令结果未知")
+			}
+			if r := s.active; r != nil && r.remoteBinding == remote {
+				r.tracking.Unknown("远端钩子已失效，命令结果未知")
+			}
 			remote.ready = false
 			s.markTitleUnknown()
 		}
@@ -572,6 +581,9 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 			s.reportBlockedInput()
 		} else if remote.orphan != nil {
 			r := remote.orphan
+			if !r.finished {
+				r.tracking.Unknown("远端返回提示符，但未报告命令完成状态")
+			}
 			remote.orphan = nil
 			remote.ready = r.finished && remote.pending == 0 && !remote.dirty
 		} else if remote.pending > 0 {
@@ -599,13 +611,12 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		}
 		if r := s.active; r != nil && r.remoteBinding == remote && r.started {
 			s.captureOutput(r, nil, true)
-			r.finished = true
-			r.exitCode = code
+			r.complete(code)
 			s.confirmFinished(r)
 			s.startIdle()
 			time.AfterFunc(2*time.Second, func() { s.finishWithoutPrompt(r) })
 		} else if remote.orphan != nil && remote.orphan.started {
-			remote.orphan.finished = true
+			remote.orphan.complete(code)
 			s.confirmFinished(remote.orphan)
 			s.startIdle()
 		}
@@ -633,6 +644,9 @@ func (s *Session) remoteDisconnected() {
 	if remote.attaching {
 		s.failAttach(remote, errors.New("远端连接已结束，接入未完成"))
 	} else {
+		if r := remote.orphan; r != nil {
+			r.tracking.Unknown("远端连接已结束，命令结果未知")
+		}
 		if r := s.queued; r != nil && r.remoteBinding == remote {
 			s.queued = nil
 			s.finish(r, 1, errors.New("远端连接已结束"))
