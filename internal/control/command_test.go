@@ -13,8 +13,9 @@ import (
 )
 
 type trackedTarget struct {
-	calls  atomic.Int32
-	record *Command
+	calls      atomic.Int32
+	record     *Command
+	onDeadline func(*Command)
 }
 
 func (e *trackedTarget) Execute(context.Context, string) Result { panic("追踪请求绕过受理") }
@@ -24,6 +25,9 @@ func (e *trackedTarget) StartCommand(cmd string, record *Command, async bool) (W
 	return func(ctx context.Context) Result {
 		select {
 		case <-ctx.Done():
+			if e.onDeadline != nil {
+				e.onDeadline(record)
+			}
 			return Result{Err: ctx.Err()}
 		case <-time.After(time.Second):
 			return Result{ExitCode: 7}
@@ -160,6 +164,54 @@ func TestCommandProtocolCompatibility(t *testing.T) {
 				}
 			case <-time.After(4 * time.Second):
 				t.Fatal("协议验证超时")
+			}
+		})
+	}
+}
+
+func TestCommandWaitAlreadyClosed(t *testing.T) {
+	var log CommandLog
+	c := log.Start("closed")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	r := log.query(ctx, &workspaceStub{}, request{Action: "command.wait", CommandID: c.Status().CommandID})
+	if ctx.Err() != nil || r.Command == nil || r.Command.State != "unknown" || r.Command.WaitTimeout || !strings.Contains(r.Command.Message, "会话已关闭") {
+		t.Fatalf("未立即结束: %+v %v", r.Command, ctx.Err())
+	}
+}
+
+func TestCommandDeadlineWithFinalState(t *testing.T) {
+	for _, state := range []string{"interrupted", "completed"} {
+		t.Run(state, func(t *testing.T) {
+			e := &trackedTarget{onDeadline: func(c *Command) {
+				if state == "completed" {
+					c.Completed(7)
+				} else {
+					c.Interrupted("命令未发送")
+				}
+			}}
+			path := readTestServer(t, &workspaceStub{sessions: map[string]Executor{"a": e}})
+			c, err := connectWorkspace(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.conn.Close()
+			_ = c.conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if err := c.send(request{Action: "command.exec", Command: "once", Timeout: int64(10 * time.Millisecond)}); err != nil {
+				t.Fatal(err)
+			}
+			if ack, err := c.reply(); err != nil || ack.Phase != "accepted" {
+				t.Fatalf("%+v %v", ack, err)
+			}
+			r, err := c.reply()
+			if err != nil || r.Command == nil || r.Command.State != state || r.Command.WaitTimeout {
+				t.Fatalf("%+v %v", r.Command, err)
+			}
+			if state == "interrupted" {
+				_, err := runSession(path, "a", "once", 10*time.Millisecond, io.Discard)
+				if err == nil || !strings.Contains(err.Error(), "未发送") || strings.Contains(err.Error(), "等待超时") || strings.Contains(err.Error(), "command wait") {
+					t.Fatal(err)
+				}
 			}
 		})
 	}

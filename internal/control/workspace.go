@@ -234,7 +234,10 @@ func runSession(path, id, command string, timeout time.Duration, out io.Writer) 
 		accepted := *r.Command
 		defer func() {
 			if err != nil {
-				err = fmt.Errorf("%w。command_id=%s session_id=%s 可用 %s", err, accepted.CommandID, accepted.SessionID, accepted.actions())
+				err = fmt.Errorf("%w。command_id=%s session_id=%s", err, accepted.CommandID, accepted.SessionID)
+				if r.Command == nil || r.Command.State == "running" {
+					err = fmt.Errorf("%w 可用 %s", err, accepted.actions())
+				}
 			}
 		}()
 		r, err = c.reply()
@@ -252,9 +255,6 @@ func runSession(path, id, command string, timeout time.Duration, out io.Writer) 
 		return 1, fmt.Errorf("读取命令输出失败: %w", err)
 	}
 	if r.Error != "" {
-		if r.Command != nil && r.Command.WaitTimeout && r.Command.State != "running" {
-			return 1, fmt.Errorf("本次等待超时，命令状态 %s。%s", r.Command.State, r.Command.Message)
-		}
 		return 1, errors.New(r.Error)
 	}
 	return r.ExitCode, nil

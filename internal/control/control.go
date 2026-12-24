@@ -456,8 +456,12 @@ bound:
 	if record != nil {
 		info := record.Status()
 		if ctx.Err() == context.DeadlineExceeded && result.Err != nil {
-			info.timeout()
 			if info.State == "running" {
+				info.timeout()
+			}
+			if info.State == "completed" {
+				reply.Error = fmt.Sprintf("命令已完成，退出码 %d，未能返回完整执行结果", *info.ExitCode)
+			} else if info.Message != "" {
 				reply.Error = info.Message
 			}
 		}

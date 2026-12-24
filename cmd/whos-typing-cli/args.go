@@ -19,16 +19,16 @@ func parseArgs(args []string) (options, error) {
 	var o options
 	var timeoutSet, sessionSet, separator bool
 	if len(args) > 1 && args[0] == "command" {
-		if len(args) < 3 || (args[1] != "status" && args[1] != "wait") || args[2] == "" || strings.HasPrefix(args[2], "--") {
+		if args[1] != "status" && args[1] != "wait" {
 			return o, errors.New(usage)
 		}
-		o.action, o.commandID = "command."+args[1], args[2]
-		args = args[3:]
+		o.action = "command." + args[1]
+		args = args[2:]
 	}
 	for len(args) > 0 {
 		switch args[0] {
 		case "--async":
-			if o.async || o.commandID != "" {
+			if o.async || o.action != "" {
 				return o, errors.New("--async 仅可在执行命令时指定一次")
 			}
 			o.async, args = true, args[1:]
@@ -64,11 +64,16 @@ func parseArgs(args []string) (options, error) {
 			}
 			args = args[2:]
 			continue
+		default:
+			if o.action != "" && o.commandID == "" && args[0] != "" && !strings.HasPrefix(args[0], "--") {
+				o.commandID, args = args[0], args[1:]
+				continue
+			}
 		}
 		break
 	}
-	if o.commandID != "" {
-		if sessionSet || separator || len(args) != 0 || (timeoutSet && o.action != "command.wait") {
+	if o.action != "" {
+		if o.commandID == "" || sessionSet || separator || len(args) != 0 || (timeoutSet && o.action != "command.wait") {
 			return o, errors.New(usage)
 		}
 		return o, nil

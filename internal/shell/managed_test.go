@@ -614,11 +614,27 @@ func TestManagedCancelUnsentCleansOutput(t *testing.T) {
 	s := newManagedFixture(t)
 	blocked := make(chan struct{})
 	s.mu.Lock()
-	s.beforeWrite = func() { <-blocked }
+	defer close(blocked)
+	s.beforeWrite = func() {
+		select {
+		case <-blocked:
+		case <-time.After(3 * time.Second):
+			t.Error("等待取消超时")
+		}
+	}
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	result := s.Execute(ctx, "sleep 1")
+	var log control.CommandLog
+	record := log.Start("managed")
+	wait, err := s.StartCommand("sleep 1", record, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := wait(ctx)
+	if info := record.Status(); info.State != "interrupted" || info.ExitCode != nil {
+		t.Fatal(info)
+	}
 	if result.Err == nil || !strings.Contains(result.Err.Error(), "未发送") {
 		t.Fatalf("发送前取消应明确未发送: %v", result.Err)
 	}
@@ -631,7 +647,6 @@ func TestManagedCancelUnsentCleansOutput(t *testing.T) {
 			t.Fatalf("取消未发送请求后残留输出文件: %s", entry.Name())
 		}
 	}
-	close(blocked)
 }
 
 func TestManagedTakeoverAfterReleaseBeforeCommand(t *testing.T) {

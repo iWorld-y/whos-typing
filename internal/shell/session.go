@@ -372,7 +372,11 @@ func (s *Session) closeTracking() {
 		r.tracking.Interrupted("会话已关闭，命令未发送")
 	}
 	if r := s.active; r != nil {
-		r.tracking.Unknown("会话已关闭，命令结果未知")
+		if r.sent {
+			r.tracking.Unknown("会话已关闭，命令结果未知")
+		} else {
+			r.tracking.Interrupted("会话已关闭，命令未发送")
+		}
 	}
 	for r := range s.unconfirmed {
 		r.tracking.Unknown("会话已关闭，命令结果未知")

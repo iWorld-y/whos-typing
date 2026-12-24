@@ -155,3 +155,40 @@ func waitTracked(record *control.Command) control.CommandInfo {
 	}
 	return record.Status()
 }
+
+func TestRemoteCancelPendingInjection(t *testing.T) {
+	var log control.CommandLog
+	remote := &remoteSession{}
+	output, err := os.CreateTemp(t.TempDir(), "output-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := []byte("\x00WT-INJECT:test:pending")
+	r := &request{tracking: log.Start("remote"), remoteBinding: remote, remote: true, inject: packet, output: output}
+	s := &Session{active: r, remote: remote, token: "test"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := s.waitCommand(ctx, r)
+	if result.Err == nil || r.inject != nil || s.active != nil || remote.orphan != nil || r.tracking.Status().State != "interrupted" {
+		t.Fatalf("取消后仍有待发送内容或状态错误: %q %+v", r.inject, r.tracking.Status())
+	}
+	if n, err := s.Write(packet); err != nil || n != len(packet) {
+		t.Fatalf("迟到注入包未被丢弃: %d %v", n, err)
+	}
+}
+
+func TestCloseTrackingActive(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		var log control.CommandLog
+		r := &request{tracking: log.Start("remote"), sent: sent, remote: true}
+		s := &Session{active: r}
+		s.closeTracking()
+		want := "interrupted"
+		if sent {
+			want = "unknown"
+		}
+		if info := r.tracking.Status(); info.State != want || info.ExitCode != nil {
+			t.Errorf("sent=%t: %+v", sent, info)
+		}
+	}
+}

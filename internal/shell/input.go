@@ -203,6 +203,7 @@ func (s *Session) waitCommand(ctx context.Context, r *request) control.Result {
 			s.restoreQueuedControl(r)
 		}
 		if s.active == r && len(r.inject) > 0 && !r.injecting {
+			r.inject = nil
 			s.active = nil
 			s.state(false)
 			r.tracking.Interrupted("排队已取消，远端命令未发送")

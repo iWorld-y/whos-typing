@@ -41,3 +41,31 @@ func TestCommandOutput(t *testing.T) {
 		t.Fatalf("%d %s %v", code, out.String(), err)
 	}
 }
+
+func TestCommandOptionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		timeout time.Duration
+		json    bool
+	}{
+		{[]string{"status", "--json", "id"}, 0, true},
+		{[]string{"wait", "--timeout", "5s", "id"}, 5 * time.Second, false},
+		{[]string{"wait", "--json", "id", "--timeout", "5s"}, 5 * time.Second, true},
+		{[]string{"wait", "--timeout", "5s", "--json", "id"}, 5 * time.Second, true},
+	} {
+		o, err := parseArgs(append([]string{"command"}, tc.args...))
+		if err != nil || o.action != "command."+tc.args[0] || o.commandID != "id" || o.timeout != tc.timeout || o.json != tc.json {
+			t.Errorf("%v: %+v %v", tc.args, o, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"wait", "--json"}, {"wait", "--timeout", "1s", "id", "--timeout", "2s"},
+		{"status", "--json", "id", "--json"}, {"status", "--timeout", "1s", "id"},
+		{"wait", "--session", "a", "id"}, {"wait", "--async", "id"}, {"status", "id", "extra"},
+		{"wait", "--json", "--unknown", "id"}, {"status", "", "id"},
+	} {
+		if _, err := parseArgs(append([]string{"command"}, args...)); err == nil {
+			t.Errorf("未拒绝 %v", args)
+		}
+	}
+}

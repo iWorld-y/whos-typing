@@ -757,9 +757,10 @@ func (s *ManagedSession) waitCommand(ctx context.Context, r *managedRequest) con
 			s.restoreIdleLocked()
 			_ = r.output.Close()
 			_ = os.Remove(r.output.Name())
+			err := errors.New("执行已取消，命令未发送")
+			s.finish(r, 1, err)
 			s.mu.Unlock()
-			s.finish(r, 1, errors.New("执行已取消，命令未发送"))
-			return control.Result{Err: errors.New("执行已取消，命令未发送")}
+			return control.Result{Err: err}
 		}
 		if s.active == r {
 			s.active = nil

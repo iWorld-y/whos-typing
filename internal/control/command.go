@@ -120,14 +120,17 @@ func (l *CommandLog) query(ctx context.Context, ws Workspace, req request) respo
 	if c == nil {
 		return response{Error: "命令 ID 不存在或已失效"}
 	}
-	if req.Action == "command.wait" {
+	info := c.Status()
+	_, _, err := ws.ResolveSession(info.SessionID)
+	if req.Action == "command.wait" && info.State == "running" && err == nil {
 		select {
 		case <-c.done:
 		case <-ctx.Done():
 		}
+		info = c.Status()
+		_, _, err = ws.ResolveSession(info.SessionID)
 	}
-	info := c.Status()
-	if _, _, err := ws.ResolveSession(info.SessionID); err != nil {
+	if err != nil {
 		c.Unknown("未收到完成通知，结果未知")
 		info = c.Status()
 		info.Message = "所属会话已关闭。" + info.Message
