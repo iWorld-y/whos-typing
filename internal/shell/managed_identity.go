@@ -13,8 +13,17 @@ import (
 const managedIdentityChannel = "managed_ssh"
 
 type managedIdentityProbe struct {
-	id     string
-	result chan hostidentity.Identity
+	id      string
+	result  chan hostidentity.Identity
+	aborted chan struct{}
+}
+
+// abortIdentityProbeLocked 取消当前核验并立即唤醒等待方。
+func (s *ManagedSession) abortIdentityProbeLocked() {
+	if p := s.identityProbe; p != nil {
+		s.identityProbe = nil
+		close(p.aborted)
+	}
 }
 
 // SessionIdentity 返回受管 Bash 的身份快照，不发送远端消息。
@@ -43,7 +52,9 @@ func (s *ManagedSession) StartCheckedCommand(ctx context.Context, command, expec
 		s.mu.Unlock()
 		return nil, identityAdmissionError(expect, err)
 	}
-	probe := &managedIdentityProbe{id: rand.Text(), result: make(chan hostidentity.Identity, 1)}
+	probe := &managedIdentityProbe{
+		id: rand.Text(), result: make(chan hostidentity.Identity, 1), aborted: make(chan struct{}),
+	}
 	s.identityProbe = probe
 	s.sendMessageLocked(map[string]any{"t": "verify", "id": probe.id}, nil)
 	s.mu.Unlock()
@@ -51,6 +62,7 @@ func (s *ManagedSession) StartCheckedCommand(ctx context.Context, command, expec
 	var err error
 	select {
 	case identity = <-probe.result:
+	case <-probe.aborted:
 	case <-s.readerDone:
 		err = errors.New("受管 Bash 已结束")
 	case <-ctx.Done():
@@ -59,7 +71,7 @@ func (s *ManagedSession) StartCheckedCommand(ctx context.Context, command, expec
 	s.mu.Lock()
 	if s.identityProbe != probe {
 		s.mu.Unlock()
-		return nil, hostidentity.Unknown(managedIdentityChannel).Check(expect)
+		return nil, identityAdmissionError(expect, errors.New("受管 SSH 核验已中止"))
 	}
 	s.identityProbe = nil
 	if err == nil {

@@ -4,6 +4,7 @@ package shell
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -91,7 +92,13 @@ func (s *Session) sessionIdentityLocked() hostidentity.Identity {
 }
 
 // StartCheckedCommand 使用同一输入队列执行独立探测，通过后才登记业务命令。
-func (s *Session) StartCheckedCommand(ctx context.Context, command, expect string, async bool, register func() *control.Command) (control.WaitResult, error) {
+func (s *Session) StartCheckedCommand(ctx context.Context, command, expect string, async bool, register func() *control.Command) (_ control.WaitResult, err error) {
+	if command == "" {
+		return nil, errors.New("命令不能为空")
+	}
+	if strings.IndexByte(command, 0) >= 0 {
+		return nil, errors.New("远端命令不能包含 NUL 字节")
+	}
 	ctx, cancel := context.WithTimeout(ctx, identityTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -129,6 +136,13 @@ func (s *Session) StartCheckedCommand(ctx context.Context, command, expect strin
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer func() {
+		// 只撤销本次探测取得的控制权，保留同时发生的接管和后续命令。
+		if err != nil && owner == ControlHuman && s.owner == ControlAgent && s.attachActivity.busy == busy {
+			s.stopIdle()
+			s.setControl(ControlHuman)
+		}
+	}()
 	if s.remote != r || !r.ready || s.closed || s.owner != ControlAgent || input != s.attachActivity.input || busy != s.attachActivity.busy {
 		return nil, hostidentity.Unknown(remoteIdentityChannel).Check(expect)
 	}
@@ -149,10 +163,6 @@ func (s *Session) StartCheckedCommand(ctx context.Context, command, expect strin
 	}
 	r.identity = i
 	if err := i.Check(expect); err != nil {
-		if owner == ControlHuman {
-			s.stopIdle()
-			s.setControl(owner)
-		}
 		return nil, err
 	}
 	return s.startCommandLocked(command, nil, async, nil, register)

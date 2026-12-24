@@ -1,11 +1,13 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -183,4 +185,133 @@ func TestManagedHostIdentity(t *testing.T) {
 		t.Fatal(got)
 	}
 	checkIdentityCommand(t, s, command, i.Hostname, true, false)
+}
+
+func TestManagedHostIdentityProbeInterrupted(t *testing.T) {
+	for _, takeover := range []bool{true, false} {
+		name := "ctrl-c"
+		if takeover {
+			name = "takeover"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := &ManagedSession{owner: ControlHuman, humanPrompt: true}
+			if takeover {
+				s.owner, s.bashReady, s.humanPrompt = ControlAgent, true, false
+			}
+			s.cond = sync.NewCond(&s.mu)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			registered := make(chan struct{}, 1)
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.StartCheckedCommand(ctx, "printf unexpected", "fixture", true, func() *control.Command {
+					registered <- struct{}{}
+					return (&control.CommandLog{}).Start("test")
+				})
+				done <- err
+			}()
+			managedWait(t, s, func() bool { return s.identityProbe != nil })
+			if takeover {
+				s.TakeOver()
+			} else if _, err := s.Write([]byte{3}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "核验已中止") {
+					t.Fatalf("取消结果: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("核验取消后没有立即返回")
+			}
+			select {
+			case <-registered:
+				t.Fatal("取消核验产生了业务命令记录")
+			default:
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.identityProbe != nil {
+				t.Fatal("取消后仍保留核验请求")
+			}
+			for _, entry := range s.out {
+				if entry.command {
+					t.Fatal("取消核验后发送了业务命令")
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteHostIdentityPreflightAndControlRestoration(t *testing.T) {
+	f := remoteFixture(t)
+	attachFixture(t, f)
+	s := f.s
+	if owner := s.ControlOwner(); owner != ControlHuman {
+		t.Fatalf("测试窗格并非人类控制: %v", owner)
+	}
+
+	sent := make(chan string, 2)
+	s.SetSender(func(data []byte) { sent <- string(data) })
+	preflight, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	for _, tc := range []struct{ command, reason string }{{"", "命令不能为空"}, {"\x00", "NUL"}} {
+		_, err := s.StartCheckedCommand(preflight, tc.command, "fixture", true, func() *control.Command {
+			t.Error("非法命令产生了业务命令记录")
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.reason) {
+			t.Fatalf("非法命令的拒绝原因: %v", err)
+		}
+	}
+	select {
+	case got := <-sent:
+		t.Fatalf("非法命令触发了远端探测: %q", got)
+	default:
+	}
+	if owner := s.ControlOwner(); owner != ControlHuman {
+		t.Fatalf("非法命令改变了控制权: %v", owner)
+	}
+
+	queued := make(chan struct{}, 1)
+	s.SetSender(func(data []byte) {
+		if bytes.HasPrefix(data, []byte("\x00WT-REQUEST:")) {
+			f.input <- append([]byte(nil), data...)
+		} else if bytes.HasPrefix(data, []byte("\x00WT-INJECT:")) {
+			// 让探测通过输入屏障，但模拟 PTY 写入前未完成核验。
+			queued <- struct{}{}
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	registered := make(chan struct{}, 1)
+	go func() {
+		_, err := s.StartCheckedCommand(ctx, "printf unexpected", "fixture", false, func() *control.Command {
+			registered <- struct{}{}
+			return (&control.CommandLog{}).Start("test")
+		})
+		done <- err
+	}()
+	select {
+	case <-queued:
+	case <-time.After(2 * time.Second):
+		t.Fatal("核验未到达输入屏障")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("未完成核验却受理了命令")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("核验超时后未返回")
+	}
+	select {
+	case <-registered:
+		t.Fatal("核验超时产生了业务命令记录")
+	default:
+	}
+	if owner := s.ControlOwner(); owner != ControlHuman {
+		t.Fatalf("核验超时后未恢复人类控制: %v", owner)
+	}
 }

@@ -3,6 +3,7 @@ package hostidentity
 
 import (
 	_ "embed"
+	"encoding/base64"
 	"net/netip"
 	"strings"
 )
@@ -18,10 +19,17 @@ var IPsShell = strings.Join(strings.Fields(ipsScript), " ")
 // HostnameShell 先读取系统主机名，再回退到内核节点名。
 const HostnameShell = `command hostname 2>/dev/null || command uname -n 2>/dev/null`
 
-// quote 将文字安全地传给 POSIX Shell。
-func quote(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+// guardLauncher 只把固定脚本与 Base64 参数交给登录 Shell。
+const guardLauncher = `wt_decode() {
+    wt_text=$(printf %s "$1" | command base64 -d 2>/dev/null && printf .) ||
+        wt_text=$(printf %s "$1" | command base64 -D 2>/dev/null && printf .) ||
+        { printf "%s\n" "无法解码远端主机校验请求（业务命令未执行）" >&2; return 125; }
+    printf %s "$wt_text"
 }
+wt_script=$(wt_decode "$1") || exit 125
+wt_command=$(wt_decode "$2") || exit 125
+wt_expected=$(wt_decode "$3") || exit 125
+exec sh -c "${wt_script%.}" sh "${wt_expected%.}" "${wt_command%.}" "$4"`
 
 // GuardedCommand 在同一 SSH 请求内校验主机，匹配后才启动用户的远端 Shell。
 func GuardedCommand(expect, command string) string {
@@ -71,5 +79,8 @@ exit 125`
 	if _, err := netip.ParseAddr(expect); err == nil {
 		kind = "ip"
 	}
-	return "sh -c " + quote(script) + " sh " + quote(expect) + " " + quote(command) + " " + kind
+	encode := func(value string) string {
+		return "'" + base64.StdEncoding.EncodeToString([]byte(value)) + "'"
+	}
+	return "sh -c '" + guardLauncher + "' sh " + encode(script) + " " + encode(command) + " " + encode(expect) + " " + kind
 }

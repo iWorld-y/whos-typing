@@ -587,9 +587,8 @@ func (s *ManagedSession) Write(p []byte) (int, error) {
 	s.pasteVersion++
 	if s.blocksHumanInput() {
 		if isInterrupt(p) {
-			if s.identityProbe != nil {
-				s.identityProbe = nil
-			}
+			s.abortIdentityProbeLocked()
+			s.armIdle()
 			s.sendKeyboardLocked([]byte{3})
 			return len(p), nil
 		}

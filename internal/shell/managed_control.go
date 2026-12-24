@@ -59,7 +59,7 @@ func (s *ManagedSession) setControl(owner ControlOwner) {
 			s.finishPasteLocked(r, control.ErrPasteUnknown)
 		}
 	}
-	s.identityProbe = nil
+	s.abortIdentityProbeLocked()
 	s.owner = owner
 	if s.onControl != nil {
 		s.onControl(owner)

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"whos-typing/internal/hostidentity"
@@ -126,6 +127,9 @@ func (l *Link) RunExpected(command, expectHost string, out, errOut io.Writer) (i
 		return 1, errors.New("连接不可用，请显式 connect；命令未发送")
 	}
 	if expectHost != "" {
+		if strings.IndexByte(command, 0) >= 0 {
+			return 2, errors.New("远端命令不能包含 NUL 字节")
+		}
 		if err := hostidentity.ValidateExpected(expectHost); err != nil {
 			return 2, err
 		}

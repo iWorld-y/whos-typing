@@ -155,7 +155,7 @@ Agent 命令结束后，连续 60 秒没有新命令时，终端自动将控制�
 | `managed_ssh` | 受管 Bash 启动时采集身份。每次受保护执行经独立控制通道在目标 Bash 实时采集。 |
 | `remote_attach` | 已接入的交互式 Bash 通过提示符报告主机名、用户名和目录；接口 IP 在接入与实时校验时采集，普通提示符复用最近的列表。 |
 | `local` | 本地 Shell 或尚未接入的 SSH 窗格的远端身份为 `unknown`。此通道拒绝 `--expect-host`。 |
-| 独立 `ssh run` | 在同一次远端请求内校验后再执行。`ssh status` 只报告复用连接，不提供 Bash 身份或会话 ID。 |
+| 独立 `ssh run` | 在同一次远端请求内校验后再执行。受保护执行需要远端有 `sh`、`awk` 和 `base64`，登录 Shell 可以是 fish。`ssh status` 只报告复用连接，不提供 Bash 身份或会话 ID。 |
 
 三个身份查询都只读，即时返回。`list/current` 将可用身份标为 `cached`；`status` 可以返回最近一次仍适用的实时观测 `verified`。实时观测本身可能与调用方期望不符，应以受保护执行的返回结果为准。新观测取代核验快照时回到 `cached`，连接或绑定失效时清空旧身份并返回 `unknown`。
 
