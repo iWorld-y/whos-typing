@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"whos-typing/internal/control"
 )
 
 type attachConfirmation struct {
@@ -21,13 +24,19 @@ type attachConfirmation struct {
 }
 
 func (c controller) AttachAuto(ctx context.Context, shellName string, notify func() error) error {
+	return c.AttachAutoWithStableWait(ctx, shellName, 0, notify)
+}
+
+func (c controller) AttachAutoWithStableWait(ctx context.Context, shellName string, wait time.Duration, notify func() error) error {
 	if c.confirmation == nil {
 		return errors.New("窗口不支持远端接入确认")
 	}
 	if c.pane == nil || c.pane.ctx == nil {
 		return errors.New("目标会话不可用")
 	}
-	return c.attachAutoWith(ctx, shellName, notify, c.Session.AttachAuto)
+	return c.attachAutoWith(ctx, shellName, notify, func(ctx context.Context, name string, confirm func(context.Context) error) error {
+		return c.Session.AttachAutoWithStableWait(ctx, name, wait, confirm)
+	})
 }
 
 func (c controller) attachAutoWith(ctx context.Context, shellName string, notify func() error, attach func(context.Context, string, func(context.Context) error) error) error {
@@ -37,6 +46,12 @@ func (c controller) attachAutoWith(ctx context.Context, shellName string, notify
 	stop := context.AfterFunc(c.pane.ctx, cancel)
 	defer stop()
 	return attach(ctx, shellName, func(ctx context.Context) error {
+		if c.pane.terminal != nil && isPasswordPrompt(c.pane.terminal.Text()) {
+			return &control.AttachDiagnostic{
+				Reason: control.AttachForegroundBusy, Message: "目标窗格显示密码或口令提示",
+				SuggestedAction: "请完成登录，回到远端 Bash 空提示符后重新接入",
+			}
+		}
 		if auto {
 			return nil
 		}

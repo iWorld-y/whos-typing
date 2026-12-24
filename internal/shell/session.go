@@ -95,6 +95,8 @@ type Session struct {
 	pasteOutputPending  chan struct{}
 	foregroundEditGroup int
 	foregroundEdit      bool
+	attachActivity      attachActivity
+	attachHumanWrites   int
 	remote              *remoteSession
 	retired             []*remoteSession
 	closed              bool

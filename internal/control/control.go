@@ -18,38 +18,42 @@ import (
 )
 
 type request struct {
-	CommandID string `json:"command_id,omitempty"`
-	Command   string `json:"command"`
-	Text      string `json:"text,omitempty"`
-	Action    string `json:"action,omitempty"`
-	Shell     string `json:"shell,omitempty"`
-	Timeout   int64  `json:"timeout,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	TabID     string `json:"tab_id,omitempty"`
-	Title     string `json:"title,omitempty"`
-	Direction string `json:"direction,omitempty"`
-	Focus     bool   `json:"focus,omitempty"`
-	Target    string `json:"target,omitempty"`
-	Config    string `json:"config,omitempty"`
+	CommandID  string `json:"command_id,omitempty"`
+	Command    string `json:"command"`
+	Text       string `json:"text,omitempty"`
+	Action     string `json:"action,omitempty"`
+	Shell      string `json:"shell,omitempty"`
+	Timeout    int64  `json:"timeout,omitempty"`
+	WaitStable int64  `json:"wait_stable,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	TabID      string `json:"tab_id,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Direction  string `json:"direction,omitempty"`
+	Focus      bool   `json:"focus,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Config     string `json:"config,omitempty"`
 }
 
 type response struct {
-	CommandTracking bool            `json:"command_tracking,omitempty"`
-	Command         *CommandInfo    `json:"command,omitempty"`
-	ExitCode        int             `json:"exit_code"`
-	Error           string          `json:"error,omitempty"`
-	Size            int64           `json:"size"`
-	Phase           string          `json:"phase,omitempty"`
-	Script          string          `json:"script,omitempty"`
-	Control         string          `json:"control,omitempty"`
-	Diagnostic      *Diagnostic     `json:"diagnostic,omitempty"`
-	Version         int             `json:"version,omitempty"`
-	MultiSession    bool            `json:"multi_session,omitempty"`
-	SessionPaste    bool            `json:"session_paste,omitempty"`
-	ManagedSSH      bool            `json:"managed_ssh,omitempty"`
-	List            *SessionList    `json:"list,omitempty"`
-	Current         *CurrentSession `json:"current,omitempty"`
-	Created         *CreatedSession `json:"created,omitempty"`
+	CommandTracking   bool              `json:"command_tracking,omitempty"`
+	Command           *CommandInfo      `json:"command,omitempty"`
+	ExitCode          int               `json:"exit_code"`
+	Error             string            `json:"error,omitempty"`
+	Size              int64             `json:"size"`
+	Phase             string            `json:"phase,omitempty"`
+	Script            string            `json:"script,omitempty"`
+	Control           string            `json:"control,omitempty"`
+	Diagnostic        *Diagnostic       `json:"diagnostic,omitempty"`
+	AttachDiagnostic  *AttachDiagnostic `json:"attach_diagnostic,omitempty"`
+	AttachDiagnostics bool              `json:"attach_diagnostics,omitempty"`
+	SessionID         string            `json:"session_id,omitempty"`
+	Version           int               `json:"version,omitempty"`
+	MultiSession      bool              `json:"multi_session,omitempty"`
+	SessionPaste      bool              `json:"session_paste,omitempty"`
+	ManagedSSH        bool              `json:"managed_ssh,omitempty"`
+	List              *SessionList      `json:"list,omitempty"`
+	Current           *CurrentSession   `json:"current,omitempty"`
+	Created           *CreatedSession   `json:"created,omitempty"`
 }
 
 // Result 包含终端原始输出、退出码及无法完成时的错误。
@@ -222,13 +226,15 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 	workspace, hasWorkspace := executor.(Workspace)
 	pasteCapability, _ := executor.(pasteWorkspace)
 	managedCapability, _ := executor.(managedWorkspace)
+	attachCapability, _ := executor.(attachDiagnosticsWorkspace)
+	boundID := req.SessionID
 	negotiated := req.Action == "hello"
 	if negotiated {
 		if !hasWorkspace {
 			_ = json.NewEncoder(conn).Encode(response{Error: "窗口不支持多会话"})
 			return
 		}
-		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil}); err != nil {
+		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil, AttachDiagnostics: attachCapability != nil && attachCapability.SupportsAttachDiagnostics()}); err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -308,6 +314,10 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 		default:
 			id, target, err := workspace.ResolveSession(req.SessionID)
 			if err != nil {
+				if isAttach(req.Action) {
+					_ = json.NewEncoder(conn).Encode(attachReply("attached", req.SessionID, err))
+					return
+				}
 				reply.Error = err.Error()
 				if req.Action == "session.paste" {
 					reply.Error = "未发送粘贴：" + reply.Error
@@ -330,6 +340,7 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 			default:
 				req.SessionID = id
 				executor = target
+				boundID = id
 				goto bound
 			}
 		}
@@ -373,36 +384,8 @@ bound:
 		_ = json.NewEncoder(conn).Encode(reply)
 		return
 	}
-	if req.Action == "attach" {
-		attacher, ok := executor.(Attacher)
-		if !ok {
-			_ = json.NewEncoder(conn).Encode(response{Error: "终端不支持远端接入"})
-			return
-		}
-		err := attacher.Attach(ctx, req.Shell, func(script string) error {
-			return json.NewEncoder(conn).Encode(response{Phase: "instructions", Script: script})
-		})
-		reply := response{Phase: "attached"}
-		if err != nil {
-			reply.Error = err.Error()
-		}
-		_ = json.NewEncoder(conn).Encode(reply)
-		return
-	}
-	if req.Action == "attach.auto" {
-		attacher, ok := executor.(AutoAttacher)
-		if !ok {
-			_ = json.NewEncoder(conn).Encode(response{Error: "终端不支持自动接入"})
-			return
-		}
-		err := attacher.AttachAuto(ctx, req.Shell, func() error {
-			return json.NewEncoder(conn).Encode(response{Phase: "confirmation"})
-		})
-		reply := response{Phase: "attached"}
-		if err != nil {
-			reply.Error = err.Error()
-		}
-		_ = json.NewEncoder(conn).Encode(reply)
+	if isAttach(req.Action) {
+		handleAttach(ctx, conn, req, executor, boundID)
 		return
 	}
 	if (req.Action != "" && !tracked && !query) || req.Timeout < 0 {

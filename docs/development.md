@@ -191,7 +191,11 @@ GUI 通过 SSH 等方式进入远端交互式 Bash 后，可以手动接入当�
 2. 自动允许关闭时，在确认框核对会话 ID 和标签页 ID。必要时点击「查看目标」，确认目标 Bash 空提示符后点击「确认接入」。自动允许开启时没有确认框，窗口直接通过同一输入队列发送接入命令。
 3. 等待 CLI 显示「远端 Bash 已接入」。随后可在另一个终端运行 `./output/whos-typing-cli --session "$SESSION_ID" 'pwd'` 等命令，命令在已接入的远端 Shell 中执行。
 
-自动接入等待确认期间，如果终端收到新输出或人工输入，接入会停止，需重新确认当前提示符。取消或连接中断后，若接入命令可能已发送，应先检查远端 Shell 状态。
+自动接入先等待目标窗格连续静默 500ms，默认最多等待 3s。使用 `--wait-stable 5s` 可延长等待上限，使用 `--wait-stable 0` 或 `--wait-stable 0s` 可关闭等待。等待期间目标窗格的新输出会重新计时，其他窗格的刷新不影响本次接入。确认开始后，目标出现新输出、人工输入或可观测的前台变化时，本次接入失效。请重新核对提示符再发起接入。
+
+使用 `attach --remote --shell bash --auto --json` 可读取最终结果。标准输出返回单个 JSON 对象，包含 `success`、`session_id` 和 `message`。失败时退出码非零，另外提供 `reason` 和 `suggested_action`。原因分别为 `human_input`（人工输入）、`terminal_output`（目标有新输出）、`foreground_busy`（前台切换、接管或输入占用）和 `unknown`（原因无法确认）。确认及手动接入说明写入标准错误。没有解析出目标时，`session_id` 可为空。
+
+旧窗口沿用原接入流程并提示无法稳定等待。若显式指定正数等待上限，CLI 会提示升级窗口。取消或断连后，若接入命令可能已发送，请先检查目标窗格的接入状态。
 
 也可以运行 `./output/whos-typing-cli --session "$SESSION_ID" attach --remote --shell bash` 使用手动方式。CLI 会输出一次性接入命令，由用户将完整命令粘贴到远端 Bash 空提示符并执行。
 

@@ -17,14 +17,17 @@ import (
 
 func waitText(t *testing.T, f *fixture, text string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(f.screen(), text) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		screen := f.screen()
+		if strings.Contains(screen, text) {
 			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("未看到 %q: %q", text, screen)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("未看到 %q: %q", text, f.screen())
 }
 
 func remoteFixture(t *testing.T) *fixture {
@@ -35,7 +38,7 @@ func remoteFixture(t *testing.T) *fixture {
 func remoteFixtureWithShell(t *testing.T, shellPath string) *fixture {
 	t.Helper()
 	f := newFixture(t, shellPath)
-	path := filepath.Join(t.TempDir(), "mock-ssh")
+	path := filepath.Join(f.s.command.Dir, "mock-ssh")
 	script := `#!/bin/sh
 printf 'WT_MENU>'
 IFS= read -r selection
@@ -49,7 +52,7 @@ exec /bin/bash --noprofile --norc -i
 	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.s.Write([]byte(f.s.quote(path) + "\r")); err != nil {
+	if _, err := f.s.Write([]byte("./mock-ssh\r")); err != nil {
 		t.Fatal(err)
 	}
 	waitText(t, f, "WT_MENU>")

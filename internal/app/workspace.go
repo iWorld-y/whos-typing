@@ -308,6 +308,9 @@ func (w *workspace) OpenManagedSSH(target, config string, focus bool) (control.C
 // SupportsSessionPaste 声明窗口可将粘贴请求路由到指定窗格。
 func (w *workspace) SupportsSessionPaste() bool { return true }
 
+// SupportsAttachDiagnostics 声明窗口支持目标窗格的稳定等待和接入诊断。
+func (w *workspace) SupportsAttachDiagnostics() bool { return true }
+
 func (w *workspace) Execute(context.Context, string) control.Result {
 	return control.Result{Err: errors.New("必须先解析会话")}
 }

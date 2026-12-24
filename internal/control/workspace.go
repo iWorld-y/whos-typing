@@ -55,11 +55,12 @@ const protocolVersion = 2
 
 // clientConn 在同一连接先确认服务能力，再发送操作。
 type clientConn struct {
-	conn            net.Conn
-	read            *bufio.Reader
-	sessionPaste    bool
-	managedSSH      bool
-	commandTracking bool
+	conn              net.Conn
+	read              *bufio.Reader
+	sessionPaste      bool
+	managedSSH        bool
+	commandTracking   bool
+	attachDiagnostics bool
 }
 
 func connectWorkspace(path string) (*clientConn, error) {
@@ -81,6 +82,7 @@ func connectWorkspace(path string) (*clientConn, error) {
 	c.sessionPaste = reply.SessionPaste
 	c.managedSSH = reply.ManagedSSH
 	c.commandTracking = reply.CommandTracking
+	c.attachDiagnostics = reply.AttachDiagnostics
 	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
@@ -374,52 +376,4 @@ func statusSessionJSON(path, id string, out io.Writer) error {
 		return json.NewEncoder(out).Encode(map[string]any{"control": r.Control, "diagnostics_available": false, "message": "当前窗口版本未提供诊断信息"})
 	}
 	return json.NewEncoder(out).Encode(r.Diagnostic)
-}
-
-// AttachSession 将远端接入绑定到指定会话。
-func AttachSession(id, shellName string, auto bool, out io.Writer) error {
-	return attachSession(socketPath(directory()), id, shellName, auto, out)
-}
-func attachSession(path, id, shellName string, auto bool, out io.Writer) error {
-	c, err := connectWorkspace(path)
-	if err != nil {
-		return err
-	}
-	defer c.conn.Close()
-	action := "attach"
-	if auto {
-		action = "attach.auto"
-	}
-	if err := c.send(request{Action: action, SessionID: id, Shell: shellName}); err != nil {
-		return err
-	}
-	for {
-		r, err := c.reply()
-		if err != nil {
-			return fmt.Errorf("终端连接已断开，接入结果未知: %w", err)
-		}
-		if r.Error != "" {
-			return errors.New(r.Error)
-		}
-		switch r.Phase {
-		case "instructions":
-			if auto {
-				return errors.New("终端响应格式错误")
-			}
-			_, err = fmt.Fprintf(out, "请在目标会话的远端 Bash 空提示符粘贴并执行以下一行：\n%s\n等待接入，按 Ctrl+C 可取消。\n", r.Script)
-		case "confirmation":
-			if !auto {
-				return errors.New("终端响应格式错误")
-			}
-			_, err = fmt.Fprintln(out, "请在 Who's Typing 窗口确认目标会话的远端 Bash 空提示符。\n等待确认和接入，按 Ctrl+C 可取消。")
-		case "attached":
-			_, err = fmt.Fprintln(out, "远端 Bash 已接入。")
-			return err
-		default:
-			return errors.New("终端响应格式错误")
-		}
-		if err != nil {
-			return err
-		}
-	}
 }

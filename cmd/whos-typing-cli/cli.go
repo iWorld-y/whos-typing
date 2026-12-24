@@ -20,7 +20,17 @@ func runWithInput(args []string, stdin io.Reader, out, errOut io.Writer) int {
 	}
 	o, err := parseArgs(args)
 	if err != nil {
-		fmt.Fprintln(errOut, err)
+		if o.action == "attach" {
+			diagnostic := control.AttachDiagnostic{
+				SessionID: o.session, Reason: control.AttachUnknown, Message: err.Error(),
+				SuggestedAction: "运行 whos-typing-cli --help 核对接入参数",
+			}
+			if writeErr := printAttach(out, errOut, o.json, control.AttachResult{AttachDiagnostic: diagnostic}); writeErr != nil {
+				fmt.Fprintln(errOut, writeErr)
+			}
+		} else {
+			fmt.Fprintln(errOut, err)
+		}
 		return 2
 	}
 	code := 0
@@ -53,7 +63,17 @@ func runWithInput(args []string, stdin io.Reader, out, errOut io.Writer) int {
 			_, err = fmt.Fprintln(out, "已交还终端控制权。")
 		}
 	case "attach":
-		err = control.AttachSession(o.session, o.shell, o.auto, out)
+		progress := out
+		if o.json {
+			progress = errOut
+		}
+		result := control.AttachSessionWithOptions(o.session, o.shell, control.AttachOptions{
+			Auto: o.auto, WaitStable: o.waitStable,
+		}, progress)
+		err = printAttach(out, errOut, o.json, result)
+		if !result.Success {
+			code = 1
+		}
 	case "session.list":
 		var list control.SessionList
 		list, err = control.ListWorkspace()
@@ -128,4 +148,21 @@ func printCommand(out io.Writer, o options, info control.CommandInfo) (int, erro
 	}
 	_, err := fmt.Fprintln(out, line)
 	return code, err
+}
+
+// printAttach 保持 JSON 输出只有一个最终结果，文本模式在失败时显示目标及建议。
+func printAttach(out, errOut io.Writer, asJSON bool, result control.AttachResult) error {
+	if asJSON {
+		return printJSON(out, result)
+	}
+	if result.Success {
+		_, err := fmt.Fprintln(out, result.Message)
+		return err
+	}
+	id := result.SessionID
+	if id == "" {
+		id = "未确定"
+	}
+	_, err := fmt.Fprintf(errOut, "远端接入失败（会话 %s）。%s\n建议：%s\n", id, result.Message, result.SuggestedAction)
+	return err
 }

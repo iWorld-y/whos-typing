@@ -4,6 +4,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -11,6 +12,7 @@ import (
 type options struct {
 	action, session, command, commandID, direction, shell, tab, title string
 	timeout                                                           time.Duration
+	waitStable                                                        *time.Duration
 	json, focus, auto, async                                          bool
 }
 
@@ -96,6 +98,10 @@ func parseArgs(args []string) (options, error) {
 		}
 		o.action, o.command = "exec", args[0]
 		return o, nil
+	}
+	if args[0] == "attach" {
+		o.action = "attach"
+		o.json = slices.Contains(args[1:], "--json")
 	}
 	if timeoutSet {
 		return o, errors.New("--timeout 仅适用于执行命令")
@@ -196,9 +202,8 @@ func parseArgs(args []string) (options, error) {
 		}
 		return o, nil
 	}
-	if args[0] == "attach" {
-		o.action = "attach"
-		var remote bool
+	if o.action == "attach" {
+		var remote, jsonSet bool
 		args = args[1:]
 		for len(args) > 0 {
 			switch args[0] {
@@ -212,6 +217,20 @@ func parseArgs(args []string) (options, error) {
 					return o, errors.New("--auto 不能重复")
 				}
 				o.auto, args = true, args[1:]
+			case "--json":
+				if jsonSet {
+					return o, errors.New("--json 不能重复")
+				}
+				jsonSet, args = true, args[1:]
+			case "--wait-stable":
+				if len(args) < 2 || o.waitStable != nil {
+					return o, errors.New("请指定一次稳定等待上限，例如 --wait-stable 3s")
+				}
+				wait, err := time.ParseDuration(args[1])
+				if err != nil || wait < 0 {
+					return o, errors.New("稳定等待上限必须为非负时间，例如 3s 或 0")
+				}
+				o.waitStable, args = &wait, args[2:]
 			case "--shell":
 				if len(args) < 2 || o.shell != "" {
 					return o, errors.New("请指定一次远端 Shell")
@@ -223,6 +242,9 @@ func parseArgs(args []string) (options, error) {
 		}
 		if !remote || o.shell != "bash" {
 			return o, errors.New("远端接入仅支持 --remote --shell bash")
+		}
+		if o.waitStable != nil && !o.auto {
+			return o, errors.New("--wait-stable 仅适用于 --auto")
 		}
 		return o, nil
 	}

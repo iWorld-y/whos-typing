@@ -38,6 +38,7 @@ func (s *Session) Read(p []byte) (int, error) {
 		if n > 0 {
 			s.mu.Lock()
 			s.notePasteOutput()
+			s.noteAttachOutput()
 			s.mu.Unlock()
 			s.readBuf = append(s.readBuf, buf[:n]...)
 			s.parse(false)
@@ -56,6 +57,12 @@ func (s *Session) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 	}
+}
+
+// noteAttachOutput 在解析之前记录目标伪终端输出，调用方须持有 s.mu。
+func (s *Session) noteAttachOutput() {
+	s.attachActivity.lastOutput = time.Now()
+	s.cancelAttachConfirmation(attachNewOutput)
 }
 
 func (s *Session) parse(flush bool) {
@@ -198,9 +205,6 @@ func (s *Session) emit(p []byte) {
 	s.mu.Lock()
 	if !s.initSeen {
 		p = s.filterInitEcho(p, false)
-	}
-	if remote := s.remote; remote != nil && remote.attaching && !remote.injected && len(p) != 0 {
-		remote.changed = true
 	}
 	if remote := s.remote; remote != nil && remote.attaching && remote.injected && !remote.echoDone {
 		p = remote.filterAttachEcho(p, false)

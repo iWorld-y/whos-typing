@@ -72,6 +72,8 @@ func (s *Session) PasteText(ctx context.Context, text string, inspect func() Pas
 		return errors.New("目标窗格已有粘贴请求")
 	}
 	s.paste = r
+	s.attachActivity.busy++
+	s.cancelAttachConfirmation(func() error { return attachBusy("目标窗格正在处理粘贴请求") })
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -281,6 +283,8 @@ func (s *Session) trackPasteInput(state pasteState, payload []byte) {
 		} else {
 			s.trackInput(payload)
 		}
+	} else {
+		s.trackForegroundEdit(payload)
 	}
 }
 
@@ -290,6 +294,16 @@ func encodePaste(text string, mode PasteMode) []byte {
 		return []byte("\x1b[200~" + text + "\x1b[201~")
 	}
 	return []byte(strings.NewReplacer("\r\n", "\r", "\n", "\r").Replace(text))
+}
+
+// markForegroundEdit 记录已收到但尚未经过输入队列的前台按键或粘贴。
+func (s *Session) markForegroundEdit() {
+	if s.pty != nil {
+		if group, err := s.foregroundGroup(); err == nil {
+			s.foregroundEditGroup = group
+			s.foregroundEdit = true
+		}
+	}
 }
 
 // trackForegroundEdit 记录前台程序中可观察的人工输入，不把 Shell 的 pending 当作输入行。

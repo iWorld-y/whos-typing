@@ -13,49 +13,51 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"whos-typing/internal/control"
 )
 
 type remoteSession struct {
-	token      string
-	marker     []byte
-	bootstrap  string
-	input      []byte
-	attachDone chan error
-	attaching  bool
-	installed  bool
-	ready      bool
-	pending    int
-	dirty      bool
-	line       []byte
-	lineEdited bool
-	pasting    bool
-	pasteMark  []byte
-	exit       bool
-	orphan     *request
-	prompt     string
-	idleOutput []byte
-	group      int
-	keys       uint64
-	changed    bool
-	auto       []byte
-	autoCtx    context.Context
-	autoCancel context.CancelFunc
-	injected   bool
-	injecting  bool
-	resetWrite bool
-	echo       []byte
-	echoDone   bool
-	recovery   bool
-	previous   *remoteSession
-	title      *TitleContext
+	token       string
+	marker      []byte
+	bootstrap   string
+	input       []byte
+	attachDone  chan error
+	attaching   bool
+	installed   bool
+	ready       bool
+	pending     int
+	dirty       bool
+	line        []byte
+	lineEdited  bool
+	pasting     bool
+	pasteMark   []byte
+	exit        bool
+	orphan      *request
+	prompt      string
+	idleOutput  []byte
+	group       int
+	activity    attachState
+	auto        []byte
+	autoCtx     context.Context
+	autoCancel  context.CancelCauseFunc
+	autoFailure error
+	injected    bool
+	injecting   bool
+	resetWrite  bool
+	echo        []byte
+	echoDone    bool
+	recovery    bool
+	previous    *remoteSession
+	title       *TitleContext
 }
 
 // Attach 等待用户在远端 Bash 中手动执行接入命令；它不会写入终端。
 func (s *Session) Attach(ctx context.Context, shellName string, show func(string) error) error {
-	return s.attach(ctx, shellName, show, false)
+	return s.attach(ctx, shellName, show, false, nil)
 }
 
-func (s *Session) attach(ctx context.Context, shellName string, show func(string) error, recovery bool) error {
+func (s *Session) attach(ctx context.Context, shellName string, show func(string) error, recovery bool, stable *attachState) error {
 	if shellName != "bash" {
 		return errors.New("目前只支持接入远端 Bash")
 	}
@@ -66,6 +68,10 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 	r := &remoteSession{token: hex.EncodeToString(nonce[:]), attaching: true, attachDone: make(chan error, 1), recovery: recovery}
 	r.marker = []byte("\x1eWT:" + r.token + ":")
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if s.closed || s.send == nil {
 		s.mu.Unlock()
 		return errors.New("终端会话尚未启动或已经结束")
@@ -82,15 +88,26 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 	}
 	if s.paste != nil || (!recovery && (s.active != nil || s.queued != nil)) || (s.remote != nil && (s.remote.attaching || (!recovery && s.remote.ready))) {
 		s.mu.Unlock()
-		return errors.New("终端正在执行命令或远端已接入")
+		return attachBusy("终端正在执行命令、处理粘贴或已有远端接入")
 	}
-	group, err := s.foregroundGroup()
-	if err != nil || group <= 1 || group == s.command.Process.Pid {
-		s.mu.Unlock()
-		return errors.New("无法确认外层 Shell 正在运行远端连接")
+	if stable != nil || recovery {
+		state, err := s.attachState(stable, recovery)
+		if err == nil && stable != nil && state.lastOutput != stable.lastOutput {
+			err = attachNewOutput()
+		}
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		r.activity, r.group = state, state.group
+	} else {
+		group, err := s.foregroundGroup()
+		if err != nil || group <= 1 || group == s.command.Process.Pid {
+			s.mu.Unlock()
+			return errors.New("无法确认外层 Shell 正在运行远端连接")
+		}
+		r.group = group
 	}
-	r.group = group
-	r.keys = s.keys
 	previous := s.remote
 	r.previous = previous
 	if s.remote != nil {
@@ -105,6 +122,8 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 		}
 	}
 	r.bootstrap = remoteBootstrap(r.token, tokens...)
+	s.attachActivity.busy++
+	r.activity.busy = s.attachActivity.busy
 	s.remote = r
 	s.mu.Unlock()
 	if recovery {
@@ -147,35 +166,55 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 
 // AttachAuto 等待界面确认后，将接入命令排入终端输入队列。
 func (s *Session) AttachAuto(ctx context.Context, shellName string, confirm func(context.Context) error) error {
-	return s.attachAuto(ctx, shellName, confirm, false)
+	return s.AttachAutoWithStableWait(ctx, shellName, 0, confirm)
 }
 
-func (s *Session) attachAuto(ctx context.Context, shellName string, confirm func(context.Context) error, recovery bool) error {
+// AttachAutoWithStableWait 先确认目标窗格稳定，再发起一次自动接入。
+func (s *Session) AttachAutoWithStableWait(ctx context.Context, shellName string, wait time.Duration, confirm func(context.Context) error) error {
+	if shellName != "bash" {
+		return errors.New("目前只支持接入远端 Bash")
+	}
+	if wait < 0 {
+		return errors.New("稳定等待上限不能小于 0")
+	}
+	stable, err := s.waitAttachStable(ctx, wait)
+	if err != nil {
+		return err
+	}
+	return s.attachAuto(ctx, shellName, confirm, false, &stable)
+}
+
+func (s *Session) attachAuto(ctx context.Context, shellName string, confirm func(context.Context) error, recovery bool, stable *attachState) error {
 	if confirm == nil {
 		return errors.New("远端接入需要窗口确认")
 	}
-	s.mu.Lock()
-	manual := s.owner == ControlHumanTakeover
-	s.mu.Unlock()
-	if manual && !recovery {
-		return errors.New("终端已由人类接管，请等待交还 Agent")
-	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	confirmation, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	err := s.attach(ctx, shellName, func(script string) error {
 		s.mu.Lock()
 		r := s.remote
-		if r == nil || !r.attaching || (s.owner == ControlHumanTakeover && !r.recovery) {
+		if r == nil || !r.attaching || r.bootstrap != script {
 			s.mu.Unlock()
-			return errors.New("终端已由人类接管，远端接入已取消")
+			return errors.New("远端接入已经结束")
 		}
-		r.autoCancel = cancel
+		if err := s.checkAutoAttach(r); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		r.autoCancel = stop
 		s.mu.Unlock()
-		if err := confirm(ctx); err != nil {
+		go s.watchAttachConfirmation(confirmation, r, stop)
+		err := confirm(confirmation)
+		if cause := context.Cause(confirmation); cause != nil {
+			return cause
+		}
+		if err != nil {
 			return err
 		}
 		return s.queueAttach(ctx, script)
-	}, recovery)
+	}, recovery, stable)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return errors.New("远端接入超时，请重新确认")
 	}
@@ -192,9 +231,6 @@ func (s *Session) queueAttach(ctx context.Context, script string) error {
 	if r == nil || !r.attaching || r.bootstrap != script || s.closed || s.send == nil {
 		return errors.New("远端接入已经结束")
 	}
-	if s.owner == ControlHumanTakeover && !r.recovery {
-		return errors.New("终端已由人类接管，请等待交还 Agent")
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -209,12 +245,18 @@ func (s *Session) queueAttach(ctx context.Context, script string) error {
 
 // checkAutoAttach 由持有 s.mu 的调用方调用。
 func (s *Session) checkAutoAttach(r *remoteSession) error {
-	if len(r.input) != 0 || r.changed || s.dirty || s.keys != r.keys || s.keys > s.submitted {
-		return errors.New("确认期间终端状态发生变化，请重新确认远端提示符")
+	if r.autoFailure != nil {
+		return r.autoFailure
 	}
-	group, err := s.foregroundGroup()
-	if err != nil || group != r.group {
-		return errors.New("远端连接状态发生变化，请重新接入")
+	if len(r.input) != 0 {
+		return attachHumanInput()
+	}
+	current, err := s.attachState(&r.activity, r.recovery)
+	if err != nil {
+		return err
+	}
+	if current.lastOutput != r.activity.lastOutput {
+		return attachNewOutput()
 	}
 	return nil
 }
@@ -345,10 +387,15 @@ func (r *remoteSession) attachInputError(s *Session) error {
 		for pos < len(input) && pos < len(expected) && input[pos] == expected[pos] {
 			pos++
 		}
-		return fmt.Errorf("接入期间有其他输入或接入命令不完整（输入 %d 字节，期望 %d 字节，首处差异位置 %d）；请在空提示符重新接入", len(input), len(expected), pos+1)
+		message := fmt.Sprintf("接入期间有其他输入或接入命令不完整（输入 %d 字节，期望 %d 字节，首处差异位置 %d）", len(input), len(expected), pos+1)
+		reason := control.AttachUnknown
+		if len(input) != 0 {
+			reason = control.AttachHumanInput
+		}
+		return attachError(reason, message, "请在远端 Bash 空提示符重新发起接入，并使用新生成的完整命令")
 	}
 	if s.keys > s.submitted {
-		return errors.New("接入期间有其他输入或按键尚未提交，请在空提示符重新接入")
+		return attachError(control.AttachHumanInput, "接入期间有其他输入或按键尚未提交", "请在远端 Bash 空提示符重新接入")
 	}
 	return nil
 }
@@ -514,7 +561,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 	case mark == "F":
 		if remote.attaching {
 			s.flushAttachEcho(remote)
-			s.failAttach(remote, errors.New("目标不是可交互的 Bash，或 promptvars 已关闭，或 PS1、PROMPT_COMMAND 不可修改"))
+			s.failAttach(remote, attachError(control.AttachUnknown, "目标不是可交互的 Bash，或 promptvars 已关闭，或 PS1、PROMPT_COMMAND 不可修改", "请回到支持 promptvars 且允许修改 PS1 和 PROMPT_COMMAND 的交互式 Bash"))
 		} else {
 			remote.prompt = ""
 			if r := remote.orphan; r != nil {
@@ -627,6 +674,9 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 
 // failAttach 由持有 s.mu 的调用方调用。
 func (s *Session) failAttach(remote *remoteSession, err error) {
+	if !remote.injected && remote.autoCancel != nil {
+		remote.autoCancel(err)
+	}
 	remote.attaching = false
 	if remote.injected {
 		s.flushAttachEcho(remote)
@@ -642,7 +692,11 @@ func (s *Session) failAttach(remote *remoteSession, err error) {
 func (s *Session) remoteDisconnected() {
 	remote := s.remote
 	if remote.attaching {
-		s.failAttach(remote, errors.New("远端连接已结束，接入未完成"))
+		if !remote.injected && remote.autoCancel != nil {
+			s.failAttach(remote, attachBusy("远端连接已结束，目标已返回外层 Shell"))
+		} else {
+			s.failAttach(remote, errors.New("远端连接已结束，接入未完成"))
+		}
 	} else {
 		if r := remote.orphan; r != nil {
 			r.tracking.Unknown("远端连接已结束，命令结果未知")

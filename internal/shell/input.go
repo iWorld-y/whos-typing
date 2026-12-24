@@ -55,10 +55,12 @@ func (s *Session) OnKey(mods ui.Modifiers, key ui.Key) bool {
 		s.inputBlocked = true
 		return true
 	}
-	if s.humanForegroundInput() {
+	if mods&ui.Super != 0 {
 		return false
 	}
-	if mods&ui.Super != 0 {
+	s.noteAttachInput()
+	if s.humanForegroundInput() {
+		s.markForegroundEdit()
 		return false
 	}
 	s.keys++
@@ -82,7 +84,9 @@ func (s *Session) OnPaste() bool {
 		s.inputBlocked = true
 		return true
 	}
+	s.noteAttachInput()
 	if s.humanForegroundInput() {
+		s.markForegroundEdit()
 		return false
 	}
 	s.dirty = true
@@ -172,6 +176,7 @@ func (s *Session) StartCommand(command string, tracking *control.Command, async 
 		_ = os.Remove(output.Name())
 	}
 	s.queued = r
+	s.attachActivity.busy++
 	s.stopIdle()
 	s.setControl(ControlAgent)
 	s.send(r.barrier)
@@ -239,6 +244,11 @@ func (s *Session) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	if bytes.HasPrefix(p, []byte("\x00WT-ATTACH:"+s.token+":")) {
+		// 获取写入锁后复查，避免等待上一次 PTY 写入时沿用旧确认。
+		s.mu.Unlock()
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		s.mu.Lock()
 		r := s.remote
 		if r == nil || !r.attaching || !bytes.Equal(p, r.auto) {
 			return len(p), nil
@@ -252,13 +262,9 @@ func (s *Session) Write(p []byte) (int, error) {
 			s.failAttach(r, err)
 			return len(p), nil
 		}
-		if s.owner == ControlHumanTakeover && !r.recovery {
-			s.failAttach(r, errors.New("终端已由人类接管，远端接入未发送"))
-			return len(p), nil
-		}
 		if r.recovery {
 			if (s.active != nil && s.active.injecting) || (r.previous.orphan != nil && r.previous.orphan.injecting) {
-				s.failAttach(r, errors.New("命令输入仍在发送，请稍后恢复远端接入"))
+				s.failAttach(r, attachBusy("命令输入仍在发送，请稍后恢复远端接入"))
 				return len(p), nil
 			}
 			s.abandonRemoteRequests(r.previous)
@@ -274,14 +280,12 @@ func (s *Session) Write(p []byte) (int, error) {
 		s.state(true)
 		s.parsed = append(s.parsed, []byte("\r\n[CLI] 正在接入远端 Bash\r\n")...)
 		s.mu.Unlock()
-		s.writeMu.Lock()
 		n, err := s.pty.Write(payload)
 		s.mu.Lock()
 		r.injecting = false
 		if r.resetWrite {
 			_ = s.pty.SetWriteDeadline(time.Time{})
 		}
-		s.writeMu.Unlock()
 		if err == nil && n != len(payload) {
 			err = io.ErrShortWrite
 		}
@@ -380,9 +384,12 @@ func (s *Session) Write(p []byte) (int, error) {
 		s.inputBlocked = true
 		return len(p), nil
 	}
+	s.noteAttachInput()
+	s.attachHumanWrites++
+	defer func() { s.attachHumanWrites-- }()
 	if s.humanForegroundInput() {
 		s.trackForegroundEdit(p)
-		if r := s.remote; r != nil && r.attaching && r.injected {
+		if r := s.remote; r != nil && r.attaching && len(r.input) <= len(r.bootstrap)+1024 {
 			r.input = append(r.input, p...)
 		}
 		return s.writePTY(p)
