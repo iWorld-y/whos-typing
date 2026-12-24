@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -160,5 +161,50 @@ func TestAttachPolicySnapshotAndTargetClose(t *testing.T) {
 			}
 			(<-updates)()
 		})
+	}
+}
+
+func TestAttachConfirmationBindingAcrossSplitFocus(t *testing.T) {
+	w := testWorkspace(t)
+	target, err := w.NewTab(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := w.SplitSession(target.SessionID, "right", false)
+	if err != nil || sibling.TabID != target.TabID {
+		t.Fatalf("同标签页分屏失败: %+v %v", sibling, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	updates := make(chan func(), 2)
+	prompt := &attachConfirmation{update: func(fn func()) { updates <- fn }}
+	done := make(chan error, 1)
+	go func() { done <- prompt.askTarget(ctx, target.SessionID, target.TabID) }()
+	select {
+	case show := <-updates:
+		show()
+	case <-ctx.Done():
+		t.Fatal("未显示接入确认")
+	}
+	if err := w.FocusSession(sibling.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if !prompt.open || prompt.sessionID != target.SessionID || prompt.tabID != target.TabID {
+		t.Fatalf("切换焦点后确认丢失原目标: %+v", prompt)
+	}
+	prompt.respond(true)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("确认后接入仍在等待")
+	}
+	select {
+	case cleanup := <-updates:
+		cleanup()
+	case <-ctx.Done():
+		t.Fatal("接入确认未清理")
 	}
 }

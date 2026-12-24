@@ -87,7 +87,9 @@ func TestRemoteRecoveryCancelledOrChanged(t *testing.T) {
 					_, err := f.s.Write([]byte("draft"))
 					return err
 				case "output":
-					f.s.emit([]byte("background output"))
+					f.s.mu.Lock()
+					f.s.noteAttachOutput()
+					f.s.mu.Unlock()
 				}
 				return nil
 			})

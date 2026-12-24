@@ -79,6 +79,7 @@ func (s *Session) TakeOver() {
 			_ = s.pty.SetWriteDeadline(time.Now())
 		}
 		s.setControl(ControlHumanTakeover)
+		s.attachActivity.busy++
 		if r := s.queued; r != nil {
 			s.queued = nil
 			s.finish(r, 1, errors.New("终端已由人类接管，排队命令未执行"))
@@ -96,12 +97,12 @@ func (s *Session) TakeOver() {
 		}
 		if r := s.remote; r != nil && r.attaching {
 			if r.autoCancel != nil {
-				r.autoCancel()
+				r.autoCancel(attachBusy("终端已由人类接管，远端接入已取消"))
 				r.autoCancel = nil
 			}
 			if len(r.auto) != 0 && !r.injected {
 				r.auto = nil
-				s.failAttach(r, errors.New("终端已由人类接管，远端接入未发送"))
+				s.failAttach(r, attachBusy("终端已由人类接管，远端接入未发送"))
 			} else if r.injecting {
 				r.resetWrite = true
 				_ = s.pty.SetWriteDeadline(time.Now())
@@ -245,7 +246,8 @@ func (s *Session) humanForegroundInput() bool {
 		((s.active != nil && !s.active.finished) || (s.remote != nil && s.remote.attaching && s.remote.injected)) {
 		return true
 	}
-	if s.remote != nil || s.pending == 0 || s.command == nil || s.command.Process == nil || s.pty == nil {
+	if (s.remote != nil && (!s.remote.attaching || s.remote.injected || s.remote.recovery)) ||
+		s.command == nil || s.command.Process == nil || s.pty == nil {
 		return false
 	}
 	group, err := s.foregroundGroup()

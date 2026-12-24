@@ -78,6 +78,8 @@ func newFixture(t *testing.T, shellPath string) *fixture {
 			t.Fatal(err)
 		}
 	}
+	// 禁用 macOS 登录 Shell 的会话保存，避免退出时写入测试目录。
+	t.Setenv("SHELL_SESSIONS_DISABLE", "1")
 	t.Setenv("ZDOTDIR", home)
 	t.Setenv("SHELL", shellPath)
 	dir := filepath.Join(t.TempDir(), "it's a runtime")

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"whos-typing/internal/control"
 )
 
 func TestAutomaticRemoteAttachAfterConfirmation(t *testing.T) {
@@ -30,7 +32,7 @@ func TestAutomaticRemoteAttachAfterConfirmation(t *testing.T) {
 			}
 		})
 	}()
-	<-prompted
+	receiveAttach(t, ctx, prompted)
 	f.s.mu.Lock()
 	installed := f.s.remote.installed
 	f.s.mu.Unlock()
@@ -38,7 +40,7 @@ func TestAutomaticRemoteAttachAfterConfirmation(t *testing.T) {
 		t.Fatal("用户确认前不得接入远端")
 	}
 	close(confirm)
-	if err := <-done; err != nil {
+	if err := receiveAttach(t, ctx, done); err != nil {
 		t.Fatalf("自动接入失败: %v", err)
 	}
 	if got := f.s.ControlOwner(); got != ControlAgent {
@@ -84,7 +86,7 @@ func TestTakeOverCancelsAutomaticAttachConfirmation(t *testing.T) {
 			return ctx.Err()
 		})
 	}()
-	<-prompted
+	receiveAttach(t, ctx, prompted)
 	f.s.TakeOver()
 	select {
 	case err := <-done:
@@ -119,7 +121,7 @@ func TestTakeOverCancelsQueuedAutomaticAttach(t *testing.T) {
 	if _, err := f.s.Write(pending); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err == nil {
+	if err := receiveAttach(t, ctx, done); err == nil {
 		t.Fatal("人类接管后未发送的自动接入应取消")
 	}
 	if strings.Contains(f.screen(), "__wt_prompt_") {
@@ -163,12 +165,12 @@ func TestAutomaticRemoteAttachEchoFilterPreservesOtherOutput(t *testing.T) {
 
 func TestAutomaticRemoteAttachDoesNotInjectAtMenuWithoutConfirmation(t *testing.T) {
 	f := newFixture(t, "/bin/zsh")
-	path := filepath.Join(t.TempDir(), "mock-menu")
+	path := filepath.Join(f.s.command.Dir, "mock-menu")
 	script := "#!/bin/sh\nprintf 'WT_MENU>'\nIFS= read -r selection\nprintf 'WT_MENU_UNEXPECTED\\n'\n"
 	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.s.Write([]byte(f.s.quote(path) + "\r")); err != nil {
+	if _, err := f.s.Write([]byte("./mock-menu\r")); err != nil {
 		t.Fatal(err)
 	}
 	waitText(t, f, "WT_MENU>")
@@ -217,12 +219,12 @@ func TestAutomaticRemoteAttachRejectsNewOutput(t *testing.T) {
 			}
 		})
 	}()
-	<-prompted
-	f.s.emit([]byte("background output"))
+	receiveAttach(t, ctx, prompted)
+	f.s.mu.Lock()
+	f.s.noteAttachOutput()
+	f.s.mu.Unlock()
 	close(confirm)
-	if err := <-done; err == nil {
-		t.Fatal("确认期间有新输出时不得自动接入")
-	}
+	requireAttachReason(t, receiveAttach(t, ctx, done), control.AttachTerminalOutput)
 	if strings.Contains(f.screen(), "__wt_prompt_") {
 		t.Fatal("终端输出变化后仍发送了接入命令")
 	}
@@ -246,14 +248,17 @@ func TestAutomaticRemoteAttachRejectsInterveningInput(t *testing.T) {
 			}
 		})
 	}()
-	<-prompted
+	receiveAttach(t, ctx, prompted)
 	if _, err := f.s.Write([]byte("printf user-input")); err != nil {
 		t.Fatal(err)
 	}
 	close(confirm)
-	if err := <-done; err == nil {
-		t.Fatal("确认期间出现人工输入时不得自动接入")
+	requireAttachReason(t, receiveAttach(t, ctx, done), control.AttachHumanInput)
+	requireNoAttachWrite(t, f)
+	if _, err := f.s.Write([]byte("\r")); err != nil {
+		t.Fatal(err)
 	}
+	waitText(t, f, "\r\nuser-input")
 	if strings.Contains(f.screen(), "__wt_prompt_") {
 		t.Fatal("人工输入后仍发送了接入命令")
 	}
@@ -263,7 +268,8 @@ func TestAutomaticRemoteAttachCancelledWhileQueued(t *testing.T) {
 	f := remoteFixture(t)
 	queued := make(chan []byte, 1)
 	f.s.SetSender(func(p []byte) { queued <- append([]byte(nil), p...) })
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		done <- f.s.AttachAuto(ctx, "bash", func(context.Context) error { return nil })
@@ -276,7 +282,9 @@ func TestAutomaticRemoteAttachCancelledWhileQueued(t *testing.T) {
 		t.Fatal("未收到排队的接入请求")
 	}
 	cancel()
-	if err := <-done; err == nil {
+	readCtx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	if err := receiveAttach(t, readCtx, done); err == nil {
 		t.Fatal("取消接入应返回错误")
 	}
 	if _, err := f.s.Write(pending); err != nil {
@@ -309,12 +317,8 @@ func TestAutomaticRemoteAttachRejectsInputWhileQueued(t *testing.T) {
 	if _, err := f.s.Write(pending); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err == nil {
-		t.Fatal("排队期间出现人工输入时不得自动接入")
-	}
-	if strings.Contains(f.screen(), "__wt_prompt_") {
-		t.Fatal("排队期间出现输入后仍发送了接入命令")
-	}
+	requireAttachReason(t, receiveAttach(t, ctx, done), control.AttachHumanInput)
+	requireNoAttachWrite(t, f)
 }
 
 func TestAutomaticRemoteAttachRejectsKeyWhileQueued(t *testing.T) {
@@ -339,9 +343,8 @@ func TestAutomaticRemoteAttachRejectsKeyWhileQueued(t *testing.T) {
 	if _, err := f.s.Write(pending); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err == nil {
-		t.Fatal("排队期间出现人工按键时不得自动接入")
-	}
+	requireAttachReason(t, receiveAttach(t, ctx, done), control.AttachHumanInput)
+	requireNoAttachWrite(t, f)
 }
 
 func TestAutomaticRemoteAttachBlocksUntrackedInputDuringInjection(t *testing.T) {
@@ -365,6 +368,12 @@ func TestAutomaticRemoteAttachInterruptReportsUnknownResult(t *testing.T) {
 	}
 	defer reader.Close()
 	defer writer.Close()
+	if err := reader.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	remote := &remoteSession{attaching: true, injected: true, attachDone: make(chan error, 1)}
 	s := &Session{pty: writer, remote: remote}
 	if s.OnKey(ui.Ctrl, ui.KeyC) {

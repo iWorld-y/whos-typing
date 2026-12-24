@@ -13,7 +13,7 @@ var ErrRemoteNotReady = errors.New("远端状态未同步，请确认 Bash 空�
 
 // RecoverRemote 仅供界面主动恢复；确认、输入校验及握手完成前保留人类控制权。
 func (s *Session) RecoverRemote(ctx context.Context, confirm func(context.Context) error) error {
-	if err := s.attachAuto(ctx, "bash", confirm, true); err != nil {
+	if err := s.attachAuto(ctx, "bash", confirm, true, nil); err != nil {
 		return err
 	}
 	return s.ReturnControl()
