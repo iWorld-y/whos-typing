@@ -37,12 +37,12 @@ func runWithInput(args []string, stdin io.Reader, out, errOut io.Writer) int {
 	switch o.action {
 	case "exec", "command.status", "command.wait":
 		if o.action == "exec" && !o.async {
-			code, err = control.RunSession(o.session, o.command, o.timeout, out)
+			code, err = control.RunSession(o.session, o.command, o.expectHost, o.timeout, out)
 			break
 		}
 		var info control.CommandInfo
 		if o.async {
-			info, err = control.SubmitCommand(o.session, o.command)
+			info, err = control.SubmitCommand(o.session, o.command, o.expectHost)
 		} else {
 			info, err = control.QueryCommand(o.commandID, o.action == "command.wait", o.timeout)
 		}

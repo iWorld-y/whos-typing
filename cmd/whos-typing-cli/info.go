@@ -8,8 +8,8 @@ import (
 	"whos-typing"
 )
 
-const usage = `用法: whos-typing-cli [--session ID] [--timeout 时间] [--] '命令'
-      whos-typing-cli [--session ID] --async [--json] [--] '命令'
+const usage = `用法: whos-typing-cli [--session ID] [--expect-host HOST] [--timeout 时间] [--] '命令'
+      whos-typing-cli [--session ID] [--expect-host HOST] --async [--json] [--] '命令'
       whos-typing-cli command status COMMAND_ID [--json]
       whos-typing-cli command wait COMMAND_ID [--timeout 时间] [--json]
       whos-typing-cli [--session ID] attach --remote --shell bash [--auto [--wait-stable 时间]] [--json]
@@ -21,10 +21,12 @@ const usage = `用法: whos-typing-cli [--session ID] [--timeout 时间] [--] '�
       whos-typing-cli tab rename --tab ID '标题'
       whos-typing-cli [--session ID] session split --direction {right|down} [--focus] [--json]
       whos-typing-cli ssh [--config 文件] {connect|status|disconnect} TARGET
-      whos-typing-cli ssh [--config 文件] run TARGET '命令'
+      whos-typing-cli ssh [--config 文件] run [--expect-host HOST] TARGET '命令'
       whos-typing-cli --help
       whos-typing-cli --version
 
+--expect-host 在远端执行前匹配完整主机名、短主机名或接口 IP，失败时拒绝命令。
+ssh status 仅查询 SSH 复用传输。会话身份可用 session list/current/status --json 查询。
 --async 受理后返回 command_id。等待超时后用同一 ID 查询或继续等待，不要重跑。
 command status 和 wait 只返回状态、耗时和退出码等信息。wait 完成时返回原退出码。
 多个会话时，执行、读取、控制、接入和分屏必须指定 --session。

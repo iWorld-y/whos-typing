@@ -136,6 +136,8 @@ Agent 命令结束后，连续 60 秒没有新命令时，终端自动将控制�
 
 | 字段 | 含义 |
 | --- | --- |
+| `session_id` | 本次查询绑定的会话 ID |
+| `identity` | 远端身份快照及采集通道 |
 | `control` | 当前控制方，与文本状态一致 |
 | `remote` | `none`、`attaching`、`ready` 或 `not_ready` |
 | `unknown_result` | 当前会话是否仍存在结果未知的记录，恢复接入不代表旧业务结果已确认 |
@@ -143,6 +145,27 @@ Agent 命令结束后，连续 60 秒没有新命令时，终端自动将控制�
 | `diagnostics_available` | 窗口是否支持结构化诊断 |
 
 连接未提供诊断的旧窗口时，JSON 仍返回控制方，并以 `diagnostics_available: false` 和说明文本表明其他字段不可用。不要将缺失字段当作远端已就绪。
+
+## 识别远端主机和执行前校验
+
+`session list --json`、`session current --json` 和 `session status --json` 包含 `identity`。身份包含 `channel`、`status`、可获得的 `hostname`、接口地址数组 `ips`、`user` 和 `cwd`。同一主机上的每个窗格仍有独立的 `session_id`。标题和焦点只用于界面展示和导航。
+
+| 通道 | 发现与校验 |
+| --- | --- |
+| `managed_ssh` | 受管 Bash 启动时采集身份。每次受保护执行经独立控制通道在目标 Bash 实时采集。 |
+| `remote_attach` | 已接入的交互式 Bash 通过提示符报告主机名、用户名和目录；接口 IP 在接入与实时校验时采集，普通提示符复用最近的列表。 |
+| `local` | 本地 Shell 或尚未接入的 SSH 窗格的远端身份为 `unknown`。此通道拒绝 `--expect-host`。 |
+| 独立 `ssh run` | 在同一次远端请求内校验后再执行。`ssh status` 只报告复用连接，不提供 Bash 身份或会话 ID。 |
+
+三个身份查询都只读，即时返回。`list/current` 将可用身份标为 `cached`；`status` 可以返回最近一次仍适用的实时观测 `verified`。实时观测本身可能与调用方期望不符，应以受保护执行的返回结果为准。新观测取代核验快照时回到 `cached`，连接或绑定失效时清空旧身份并返回 `unknown`。
+
+```sh
+./output/whos-typing-cli --session "$SESSION_ID" --expect-host db-01 'pwd'
+./output/whos-typing-cli --session "$SESSION_ID" --expect-host 192.0.2.10 --async --json 'pwd'
+./output/whos-typing-cli ssh --config ./ssh.conf run --expect-host db-01 db-alias 'pwd'
+```
+
+主机名按完整名称或第一段做大小写无关匹配，IP 按地址精确匹配。实时核验超时、不符或不可用时拒绝业务命令，异步请求也不会获得命令 ID。协议版本仍为 2，窗口通过 `hello.host_identity` 声明能力。旧窗口收到受保护执行请求时，CLI 会在发送命令前提示升级。主机名和 IP 用于防止选错主机，SSH 连接仍须通过主机密钥验证；独立和受管 SSH 继续禁止复用失败后直连。
 
 ## 自动接入设置
 

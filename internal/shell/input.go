@@ -108,34 +108,33 @@ func (s *Session) Execute(ctx context.Context, command string) control.Result {
 // StartCommand 完成准入并排队。异步受理后继续处理通知，无需保留输出文件。
 func (s *Session) StartCommand(command string, tracking *control.Command, async bool) (control.WaitResult, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startCommandLocked(command, tracking, async, nil, nil)
+}
+
+func (s *Session) startCommandLocked(command string, tracking *control.Command, async bool, probe *remoteIdentityProbe, register func() *control.Command) (control.WaitResult, error) {
 	if s.closed {
-		s.mu.Unlock()
 		return nil, errors.New("终端会话已结束")
 	}
 	if s.owner == ControlHumanTakeover {
-		s.mu.Unlock()
 		return nil, errors.New("终端已由人类接管，请等待交还 Agent")
 	}
 	remote := s.remote != nil && !s.remote.attaching
 	if s.remote != nil && s.remote.attaching {
-		s.mu.Unlock()
 		return nil, errors.New("远端接入尚未完成")
 	}
 	if !remote && !s.supported() {
-		s.mu.Unlock()
 		return nil, fmt.Errorf("当前 Shell %q 不支持 CLI 执行", s.kind)
 	}
 	ready := s.ready && !s.dirty && s.pending == 0
 	if remote {
 		ready = s.remote.ready && len(s.remote.idleOutput) == 0 && !s.remote.dirty && s.remote.pending == 0 && s.remote.orphan == nil
 		if strings.IndexByte(command, 0) >= 0 {
-			s.mu.Unlock()
 			return nil, errors.New("远端命令不能包含 NUL 字节")
 		}
 	}
 	if s.send == nil || !ready || s.queued != nil || s.active != nil || s.paste != nil {
 		unknown := remote && (s.remote.orphan != nil || len(s.unconfirmed) != 0)
-		s.mu.Unlock()
 		if unknown {
 			return nil, errors.New("远端命令结果未知，请接管后使用恢复远端接入")
 		}
@@ -148,7 +147,6 @@ func (s *Session) StartCommand(command string, tracking *control.Command, async 
 	if !remote {
 		source, err := os.CreateTemp(s.dir, "command-")
 		if err != nil {
-			s.mu.Unlock()
 			return nil, fmt.Errorf("创建命令文件失败: %w", err)
 		}
 		sourceName = source.Name()
@@ -156,17 +154,18 @@ func (s *Session) StartCommand(command string, tracking *control.Command, async 
 		closeErr := source.Close()
 		if err := errors.Join(writeErr, closeErr); err != nil {
 			_ = os.Remove(sourceName)
-			s.mu.Unlock()
 			return nil, fmt.Errorf("写入命令失败: %w", err)
 		}
 	}
 	output, err := os.CreateTemp(s.dir, "output-")
 	if err != nil {
 		_ = os.Remove(sourceName)
-		s.mu.Unlock()
 		return nil, fmt.Errorf("创建输出文件失败: %w", err)
 	}
-	r := &request{tracking: tracking, abandoned: async, command: command, source: sourceName, output: output, done: make(chan struct{}), remote: remote, humanBefore: s.owner == ControlHuman}
+	if register != nil {
+		tracking = register()
+	}
+	r := &request{verifiedRemote: register != nil, identityProbe: probe, tracking: tracking, abandoned: async, command: command, source: sourceName, output: output, done: make(chan struct{}), remote: remote, humanBefore: s.owner == ControlHuman}
 	if remote {
 		r.remoteBinding = s.remote
 	}
@@ -180,7 +179,6 @@ func (s *Session) StartCommand(command string, tracking *control.Command, async 
 	s.stopIdle()
 	s.setControl(ControlAgent)
 	s.send(r.barrier)
-	s.mu.Unlock()
 	return func(ctx context.Context) control.Result { return s.waitCommand(ctx, r) }, nil
 }
 
@@ -199,6 +197,9 @@ func (s *Session) waitCommand(ctx context.Context, r *request) control.Result {
 		}
 		r.abandoned = true
 		if r.remoteBinding != nil {
+			if r.identityProbe != nil {
+				r.remoteBinding.clearIdentity()
+			}
 			r.remoteBinding.ready = false
 		}
 		if s.queued == r {
@@ -299,6 +300,12 @@ func (s *Session) Write(p []byte) (int, error) {
 		if r == nil || !r.remote || !bytes.Equal(p, r.inject) {
 			return len(p), nil
 		}
+		if !s.identityForeground(r) {
+			s.active = nil
+			s.state(false)
+			s.finish(r, 1, errors.New("远端主机校验后目标已变化，命令未发送"))
+			return len(p), nil
+		}
 		line := p[len("\x00WT-INJECT:"+s.token+":"+filepath.Base(r.output.Name())+":"):]
 		r.inject = nil
 		_, err := s.writeAgentPTY(r, line)
@@ -320,7 +327,7 @@ func (s *Session) Write(p []byte) (int, error) {
 		s.queued = nil
 		ready := s.ready && !s.dirty && s.pending == 0
 		if r.remote {
-			ready = s.remote == r.remoteBinding && s.remote != nil && !s.remote.attaching && s.remote.ready && len(s.remote.idleOutput) == 0 && !s.remote.dirty && s.remote.pending == 0 && s.remote.orphan == nil
+			ready = s.remote == r.remoteBinding && s.remote != nil && !s.remote.attaching && s.remote.ready && len(s.remote.idleOutput) == 0 && !s.remote.dirty && s.remote.pending == 0 && s.remote.orphan == nil && s.identityForeground(r)
 		}
 		if s.closed || !ready || s.active != nil {
 			s.restoreQueuedControl(r)

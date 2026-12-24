@@ -158,6 +158,9 @@ func (s *ManagedSession) preparePasteWriteLocked(m *managedOut) bool {
 }
 
 func (s *ManagedSession) pastePrecheckLocked() error {
+	if s.identityProbe != nil {
+		return errors.New("正在校验远端身份，请稍后粘贴")
+	}
 	switch {
 	case s.closed || s.disconnected:
 		return errors.New("目标窗格不可用")

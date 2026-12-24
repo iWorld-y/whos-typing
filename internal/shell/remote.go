@@ -15,41 +15,44 @@ import (
 	"unsafe"
 
 	"whos-typing/internal/control"
+	"whos-typing/internal/hostidentity"
 )
 
 type remoteSession struct {
-	token       string
-	marker      []byte
-	bootstrap   string
-	input       []byte
-	attachDone  chan error
-	attaching   bool
-	installed   bool
-	ready       bool
-	pending     int
-	dirty       bool
-	line        []byte
-	lineEdited  bool
-	pasting     bool
-	pasteMark   []byte
-	exit        bool
-	orphan      *request
-	prompt      string
-	idleOutput  []byte
-	group       int
-	activity    attachState
-	auto        []byte
-	autoCtx     context.Context
-	autoCancel  context.CancelCauseFunc
-	autoFailure error
-	injected    bool
-	injecting   bool
-	resetWrite  bool
-	echo        []byte
-	echoDone    bool
-	recovery    bool
-	previous    *remoteSession
-	title       *TitleContext
+	token           string
+	marker          []byte
+	bootstrap       string
+	input           []byte
+	attachDone      chan error
+	attaching       bool
+	installed       bool
+	ready           bool
+	pending         int
+	dirty           bool
+	line            []byte
+	lineEdited      bool
+	pasting         bool
+	pasteMark       []byte
+	exit            bool
+	orphan          *request
+	prompt          string
+	idleOutput      []byte
+	group           int
+	activity        attachState
+	auto            []byte
+	autoCtx         context.Context
+	autoCancel      context.CancelCauseFunc
+	autoFailure     error
+	injected        bool
+	injecting       bool
+	resetWrite      bool
+	echo            []byte
+	echoDone        bool
+	recovery        bool
+	previous        *remoteSession
+	title           *TitleContext
+	identity        hostidentity.Identity
+	pendingIdentity *hostidentity.Identity
 }
 
 // Attach 等待用户在远端 Bash 中手动执行接入命令；它不会写入终端。
@@ -110,6 +113,9 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 	}
 	previous := s.remote
 	r.previous = previous
+	if previous != nil {
+		previous.clearIdentity()
+	}
 	if s.remote != nil {
 		s.retired = append(s.retired, s.remote)
 	}
@@ -283,6 +289,7 @@ func (s *Session) cancelAttach(r *remoteSession) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.remote == r {
+		r.clearIdentity()
 		if r.injecting {
 			r.resetWrite = true
 			_ = s.pty.SetWriteDeadline(time.Now())
@@ -312,6 +319,8 @@ func remoteBootstrap(token string, oldTokens ...string) string {
 	end := "__wt_end_" + token
 	previous := "__wt_previous_" + token
 	data := "__wt_data_" + token
+	ips := "__wt_ips_" + token
+	refresh := "__wt_ident_" + token
 	check := "__wt_check_" + token
 	attr := "__wt_attr_" + token
 	variable := "__wt_variable_" + token
@@ -331,6 +340,7 @@ func remoteBootstrap(token string, oldTokens ...string) string {
 		`{{EXIT_HOOK}}(){ eval "set -- ${{{EXIT_TRAP}}}"; builtin printf '%s' "${3-}"; };`,
 		`{{EXIT_CODE}}=$({{EXIT_HOOK}}); unset -f {{EXIT_HOOK}};`,
 		`trap '{{EXIT_STATUS}}=$?; if [[ $$ == "${{{EXIT_PID}}}" && $BASH_SUBSHELL == "${{{EXIT_PID}}_sub}" ]]; then builtin printf "{{MARK}}X:%s:%s\037" "$$" "${{{EXIT_STATUS}}}"; if [[ -n "${{{EXIT_TRAP}}}" ]]; then if {{RESTORE}} "${{{EXIT_STATUS}}}"; then eval "${{{EXIT_CODE}}}"; else eval "${{{EXIT_CODE}}}"; fi; fi; fi' EXIT;`,
+		`{{REFRESH}}(){ {{IPS}}=$({ ` + hostidentity.IPsShell + `; } | command base64 2>/dev/null | command tr -d '\n' 2>/dev/null); }; {{REFRESH}};`,
 		`{{EMIT}}(){ builtin printf '{{MARK}}P:%s\037' "${{{GEN}}}"; };`,
 		`{{PROMPT}}(){ local s=$? a p; a=$(declare -p PS1 2>/dev/null || :); a="${a#declare -}"; a="${a%% *}";`,
 		`case "$a" in *r*) builtin printf '{{MARK}}F\037'; return "$s" ;; esac;`,
@@ -348,7 +358,8 @@ func remoteBootstrap(token string, oldTokens ...string) string {
 		`unset {{ATTR}}; builtin printf '{{MARK}}I\037'; fi; fi`,
 	}, " ")
 	script = strings.NewReplacer(
-		"{{CLEANUP}}", remoteCleanup(oldTokens), "{{META}}", titlePrompt(mark, false),
+		"{{CLEANUP}}", remoteCleanup(oldTokens), "{{META}}", bashTitlePrompt(mark+"M", `"${`+ips+`-}"`),
+		"{{REFRESH}}", refresh, "{{IPS}}", ips,
 		"{{MARK}}", mark, "{{PROMPT}}", prompt, "{{EMIT}}", emit,
 		"{{GEN}}", generation, "{{BEGIN}}", begin, "{{RESTORE}}", restore,
 		"{{END}}", end, "{{PREVIOUS}}", previous, "{{DATA}}", data,
@@ -411,6 +422,7 @@ func (r *remoteSession) trackInput(s *Session, p []byte) {
 			r.submit(s)
 		} else if code == 100 && (mods-1)&4 != 0 {
 			r.exit = !r.dirty && r.pending == 0
+			r.clearIdentity()
 			r.pending++
 		} else {
 			r.dirty = true
@@ -463,6 +475,7 @@ func (r *remoteSession) trackInputByte(s *Session, b byte) {
 		r.dirty = s.keys > s.submitted
 		r.lineEdited = true
 	case 4:
+		r.clearIdentity()
 		r.exit = !r.dirty && r.pending == 0
 		r.pending++
 	default:
@@ -478,6 +491,7 @@ func (r *remoteSession) trackInputByte(s *Session, b byte) {
 func (r *remoteSession) submit(s *Session) {
 	fields := strings.Fields(string(r.line))
 	r.exit = !r.lineEdited && len(fields) > 0 && len(fields) <= 2 && (fields[0] == "exit" || fields[0] == "logout")
+	r.clearIdentity()
 	r.pending++
 	r.dirty = s.keys > s.submitted
 	r.line = nil
@@ -514,9 +528,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 	}
 	switch {
 	case strings.HasPrefix(mark, "M:"):
-		if value, ok := decodeTitleContext(mark); ok {
-			remote.title = &value
-		}
+		remote.observeIdentity(s.active, mark)
 		return true
 	case strings.HasPrefix(mark, "X:"):
 		parts := strings.Split(mark, ":")
@@ -529,6 +541,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 			return false
 		}
 		remote.ready = false
+		remote.clearIdentity()
 		if r := remote.orphan; r != nil {
 			r.tracking.Unknown("远端接入已失效，命令结果未知")
 		}
@@ -587,6 +600,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		}
 		remote.prompt = ""
 		remote.idleOutput = nil
+		remote.commitPromptIdentity()
 		if remote.attaching {
 			if !remote.installed {
 				return true
@@ -640,12 +654,17 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 				remote.exit = false
 			}
 		}
+		if !remote.ready {
+			remote.clearIdentity()
+		}
 		s.armIdle()
 		return true
 	case mark == "S":
 		if r := s.active; r != nil && r.remoteBinding == remote {
-			command := strings.ReplaceAll(r.command, "\n", "\r\n")
-			s.parsed = append(s.parsed, []byte("\r\n[CLI] "+command+"\r\n")...)
+			if r.identityProbe == nil {
+				command := strings.ReplaceAll(r.command, "\n", "\r\n")
+				s.parsed = append(s.parsed, []byte("\r\n[CLI] "+command+"\r\n")...)
+			}
 			r.started = true
 		} else if remote.orphan != nil {
 			remote.orphan.started = true
@@ -674,6 +693,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 
 // failAttach 由持有 s.mu 的调用方调用。
 func (s *Session) failAttach(remote *remoteSession, err error) {
+	remote.clearIdentity()
 	if !remote.injected && remote.autoCancel != nil {
 		remote.autoCancel(err)
 	}
@@ -691,6 +711,7 @@ func (s *Session) failAttach(remote *remoteSession, err error) {
 // remoteDisconnected 在本地 Shell 提示符出现时结束远端状态。
 func (s *Session) remoteDisconnected() {
 	remote := s.remote
+	remote.clearIdentity()
 	if remote.attaching {
 		if !remote.injected && remote.autoCancel != nil {
 			s.failAttach(remote, attachBusy("远端连接已结束，目标已返回外层 Shell"))

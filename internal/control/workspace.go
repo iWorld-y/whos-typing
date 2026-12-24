@@ -10,15 +10,18 @@ import (
 	"net"
 	"time"
 	"unicode/utf8"
+
+	"whos-typing/internal/hostidentity"
 )
 
 // SessionInfo 是可供 CLI 寻址的会话信息。
 type SessionInfo struct {
-	SessionID string `json:"session_id"`
-	TabID     string `json:"tab_id"`
-	TabTitle  string `json:"tab_title"`
-	Title     string `json:"title"`
-	Control   string `json:"control"`
+	Identity  *hostidentity.Identity `json:"identity,omitempty"`
+	SessionID string                 `json:"session_id"`
+	TabID     string                 `json:"tab_id"`
+	TabTitle  string                 `json:"tab_title"`
+	Title     string                 `json:"title"`
+	Control   string                 `json:"control"`
 }
 
 // SessionList 包含存活会话、最后选中的会话及窗口前台状态。
@@ -61,6 +64,7 @@ type clientConn struct {
 	managedSSH        bool
 	commandTracking   bool
 	attachDiagnostics bool
+	hostIdentity      bool
 }
 
 func connectWorkspace(path string) (*clientConn, error) {
@@ -83,6 +87,7 @@ func connectWorkspace(path string) (*clientConn, error) {
 	c.managedSSH = reply.ManagedSSH
 	c.commandTracking = reply.CommandTracking
 	c.attachDiagnostics = reply.AttachDiagnostics
+	c.hostIdentity = reply.HostIdentity
 	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
@@ -213,16 +218,23 @@ func FocusSession(id string) error {
 }
 
 // RunSession 在绑定的会话执行命令。
-func RunSession(id, command string, timeout time.Duration, out io.Writer) (int, error) {
-	return runSession(socketPath(directory()), id, command, timeout, out)
+func RunSession(id, command, expectHost string, timeout time.Duration, out io.Writer) (int, error) {
+	return runSessionExpected(socketPath(directory()), id, command, expectHost, timeout, out)
 }
-func runSession(path, id, command string, timeout time.Duration, out io.Writer) (code int, err error) {
+func runSession(path, id, command string, timeout time.Duration, out io.Writer) (int, error) {
+	return runSessionExpected(path, id, command, "", timeout, out)
+}
+
+func runSessionExpected(path, id, command, expectHost string, timeout time.Duration, out io.Writer) (code int, err error) {
 	c, err := connectWorkspace(path)
 	if err != nil {
 		return 1, err
 	}
 	defer c.conn.Close()
-	req := request{SessionID: id, Command: command, Timeout: int64(timeout)}
+	if expectHost != "" && (!c.hostIdentity || !c.commandTracking) {
+		return 1, errors.New("当前窗口不支持执行前主机校验，请升级 Who's Typing 窗口")
+	}
+	req := request{SessionID: id, Command: command, Timeout: int64(timeout), ExpectHost: expectHost}
 	if c.commandTracking {
 		req.Action = "command.exec"
 	}
@@ -271,8 +283,8 @@ func (c *clientConn) commandDeadline(timeout time.Duration) {
 }
 
 // SubmitCommand 异步提交，收到受理凭据后返回。
-func SubmitCommand(session, command string) (CommandInfo, error) {
-	return commandCall(socketPath(directory()), request{Action: "command.submit", SessionID: session, Command: command})
+func SubmitCommand(session, command, expectHost string) (CommandInfo, error) {
+	return commandCall(socketPath(directory()), request{Action: "command.submit", SessionID: session, Command: command, ExpectHost: expectHost})
 }
 
 // QueryCommand 按 ID 查询或重新等待，不发送命令文本。
@@ -290,6 +302,9 @@ func commandCall(path string, req request) (CommandInfo, error) {
 		return CommandInfo{}, err
 	}
 	defer c.conn.Close()
+	if req.ExpectHost != "" && (!c.hostIdentity || !c.commandTracking) {
+		return CommandInfo{}, errors.New("当前窗口不支持执行前主机校验，请升级 Who's Typing 窗口")
+	}
 	if !c.commandTracking {
 		return CommandInfo{}, errors.New("当前窗口不支持命令追踪，请升级 Who's Typing 窗口")
 	}

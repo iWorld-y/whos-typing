@@ -38,6 +38,18 @@ whos-typing-cli --session "$SESSION_ID" --timeout 30s 'sleep 60'
 - 执行前确认会话和目标符合用户意图，尤其是远端目标。Shell 正忙或有未提交的人工输入时 CLI 会拒绝执行；不要绕过保护直接向 PTY 写入。需要向前台程序发送已有授权的文本时，使用独立的粘贴入口。
 - 超时或连接断开不代表命令已停止。优先按原命令 ID 追踪，不要自动重试。无法确认时请用户在 GUI 核对。
 
+## 远端身份与执行校验
+
+`session list --json` 和 `session current --json` 即时返回缓存身份。用 `--session "$SESSION_ID" session status --json` 查询绑定会话的 `session_id` 和 `identity`。身份包含 `channel`、`status` 及可获取的 `hostname`、`ips`、`user`、`cwd`。`verified` 表示最近一次仍适用的实时观测，`cached` 表示缓存，`unknown` 表示没有可用远端身份。查询不触发探测。宿主机相同的多个窗格仍须使用各自的完整会话 ID。
+
+```sh
+whos-typing-cli --session "$SESSION_ID" --expect-host db-01 'pwd'
+whos-typing-cli --session "$SESSION_ID" --expect-host 192.0.2.10 --async --json 'pwd'
+whos-typing-cli ssh --config ./ssh.conf run --expect-host db-01 db-alias 'pwd'
+```
+
+受管 Bash（`managed_ssh`）和已接入 Bash（`remote_attach`）支持同步和异步执行前核验。未接入窗格（`local`）与未声明 `host_identity` 的旧窗口会拒绝受保护请求。主机名可使用不区分大小写的完整或短名称，也可使用接口 IP。身份变化、断线或重新接入后需重新核验。发现不匹配或核验失败时，业务命令未发送且无命令 ID。独立 `ssh run` 在远端检查后执行；`ssh status` 只查复用传输状态。SSH 仍依赖主机密钥验证。
+
 ## 按命令 ID 追踪
 
 异步执行用 `whos-typing-cli --session "$SESSION_ID" --async --json '命令'`，受理后保存 `command_id` 和实际 `session_id`。同步执行可指定 `--timeout 30s`，等待超时时从标准错误取回 `command_id`。旧窗口未提供 ID 时不要重跑。

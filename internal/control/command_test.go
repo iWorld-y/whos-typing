@@ -111,7 +111,7 @@ func TestCommandRetention(t *testing.T) {
 
 // 模拟未声明追踪能力的 v2 窗口，以及仅成功发出受理帧的窗口。
 func TestCommandProtocolCompatibility(t *testing.T) {
-	for _, mode := range []string{"legacy", "reject-async", "lost-result"} {
+	for _, mode := range []string{"legacy", "reject-async", "lost-result", "reject-host-sync", "reject-host-async"} {
 		t.Run(mode, func(t *testing.T) {
 			path := socketPath(testDir(t))
 			listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
@@ -134,7 +134,7 @@ func TestCommandProtocolCompatibility(t *testing.T) {
 				if dec.Decode(&hello) != nil || hello.Action != "hello" {
 					return
 				}
-				_ = enc.Encode(response{Version: 2, MultiSession: true, CommandTracking: mode == "lost-result"})
+				_ = enc.Encode(response{Version: 2, MultiSession: true, CommandTracking: mode == "lost-result" || strings.HasPrefix(mode, "reject-host-")})
 				if dec.Decode(&req) == nil {
 					if mode == "lost-result" {
 						_ = enc.Encode(response{Phase: "accepted", Command: &CommandInfo{SessionID: "a", CommandID: "known-id", State: "running"}})
@@ -144,8 +144,16 @@ func TestCommandProtocolCompatibility(t *testing.T) {
 				}
 				observed <- req
 			}()
-			if mode == "reject-async" {
-				if _, err := commandCall(path, request{Action: "command.submit", Command: "once"}); err == nil || !strings.Contains(err.Error(), "升级") {
+			if mode == "reject-host-sync" {
+				if _, err := runSessionExpected(path, "a", "once", "server", time.Second, io.Discard); err == nil || !strings.Contains(err.Error(), "升级") {
+					t.Fatal(err)
+				}
+			} else if mode == "reject-async" || mode == "reject-host-async" {
+				req := request{Action: "command.submit", Command: "once"}
+				if mode == "reject-host-async" {
+					req.ExpectHost = "server"
+				}
+				if _, err := commandCall(path, req); err == nil || !strings.Contains(err.Error(), "升级") {
 					t.Fatal(err)
 				}
 			} else {
@@ -159,7 +167,7 @@ func TestCommandProtocolCompatibility(t *testing.T) {
 			}
 			select {
 			case req := <-observed:
-				if mode == "reject-async" && req.Command != "" || mode == "legacy" && (req.Action != "" || req.Command != "once") || mode == "lost-result" && req.Action != "command.exec" {
+				if strings.HasPrefix(mode, "reject-") && req.Command != "" || mode == "legacy" && (req.Action != "" || req.Command != "once") || mode == "lost-result" && req.Action != "command.exec" {
 					t.Fatalf("意外请求 %+v", req)
 				}
 			case <-time.After(4 * time.Second):

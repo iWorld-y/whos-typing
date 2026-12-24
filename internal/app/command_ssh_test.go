@@ -93,6 +93,74 @@ func TestCommandLifecycleSSH(t *testing.T) {
 	if err := os.WriteFile(counter, []byte("0"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	status := func(sessionID string) control.Diagnostic {
+		t.Helper()
+		var result control.Diagnostic
+		data := cli(0, "--session", sessionID, "session", "status", "--json")
+		if err := json.Unmarshal([]byte(data), &result); err != nil || result.SessionID != sessionID || result.Identity == nil {
+			t.Fatalf("身份状态错误: %s %v", data, err)
+		}
+		return result
+	}
+	identity := status(a.SessionID).Identity
+	if identity.Status != "cached" || identity.Channel != "managed_ssh" || identity.Hostname == "" || len(identity.IPs) == 0 || identity.User == "" || identity.CWD == "" {
+		t.Fatal(identity)
+	}
+	b := open()
+	reject := "printf unexpected > '" + counter + "'"
+	for _, flags := range [][]string{{}, {"--async", "--json"}} {
+		args := append([]string{"--session", a.SessionID, "--expect-host", "wrong.invalid"}, flags...)
+		msg := cli(1, append(args, reject)...)
+		if !strings.Contains(msg, "wrong.invalid") || !strings.Contains(msg, identity.Hostname) || strings.Contains(msg, "command_id") {
+			t.Fatal(msg)
+		}
+	}
+	if count, err := os.ReadFile(counter); err != nil || string(count) != "0" {
+		t.Fatalf("不匹配的业务命令执行了: %q %v", count, err)
+	}
+	shortHost, _, _ := strings.Cut(identity.Hostname, ".")
+	if got := cli(0, "--session", a.SessionID, "--expect-host", strings.ToUpper(shortHost), "export WT_PANE=first; printf first"); got != "first" {
+		t.Fatal(got)
+	}
+	var ack control.CommandInfo
+	ackJSON := cli(0, "--session", b.SessionID, "--expect-host", identity.IPs[0], "--async", "--json", "export WT_PANE=second")
+	if err := json.Unmarshal([]byte(ackJSON), &ack); err != nil || ack.CommandID == "" || ack.SessionID != b.SessionID {
+		t.Fatalf("异步受理错误: %s %v", ackJSON, err)
+	}
+	if done := info(0, "command", "wait", ack.CommandID, "--timeout", "8s"); done.State != "completed" || done.SessionID != b.SessionID {
+		t.Fatal(done)
+	}
+	for sessionID, want := range map[string]string{a.SessionID: "first", b.SessionID: "second"} {
+		if got := cli(0, "--session", sessionID, "printf '%s' \"$WT_PANE\""); got != want {
+			t.Fatal(got)
+		}
+		if got := status(sessionID).Identity; got.Status != "verified" || got.Hostname != identity.Hostname {
+			t.Fatal(got)
+		}
+	}
+	cli(0, "tab", "rename", "--tab", a.TabID, "wrong.invalid")
+	var list control.SessionList
+	if err := json.Unmarshal([]byte(cli(0, "session", "list", "--json")), &list); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, entry := range list.Sessions {
+		if entry.SessionID == a.SessionID || entry.SessionID == b.SessionID {
+			seen[entry.SessionID] = true
+			if entry.Identity == nil || entry.Identity.Status != "cached" || entry.Identity.Hostname != identity.Hostname {
+				t.Fatal(entry)
+			}
+		}
+	}
+	if len(seen) != 2 || a.SessionID == b.SessionID {
+		t.Fatal(list)
+	}
+	cli(0, "--session", a.SessionID, "session", "focus")
+	var current control.CurrentSession
+	if err := json.Unmarshal([]byte(cli(0, "session", "current", "--json")), &current); err != nil || current.SessionID != a.SessionID || current.TabTitle != "wrong.invalid" || current.Identity == nil || current.Identity.Status != "cached" || current.Identity.Hostname != identity.Hostname {
+		t.Fatalf("当前会话身份错误: %+v %v", current, err)
+	}
+	t.Log("主机名与 IP 匹配、同步与异步错配执行次数为 0、同机双窗格和标题独立通过")
 	cmd := "f='" + strings.ReplaceAll(counter, "'", "'\\''") + "'; echo $(($(cat \"$f\")+1)) > \"$f\"; echo SECRET_OUTPUT; sleep 1; (exit 7)"
 	msg := cli(1, "--session", a.SessionID, "--timeout", "200ms", cmd)
 	match := regexp.MustCompile(`command_id=([^ ]+)`).FindStringSubmatch(msg)
@@ -112,7 +180,6 @@ func TestCommandLifecycleSSH(t *testing.T) {
 		t.Fatalf("%+v count=%s %v", got, count, err)
 	}
 	t.Logf("首次超时、再次超时、等待原退出码 7，执行次数 1，耗时 %d ms", got.ElapsedMS)
-	b := open()
 	submit := func(session string) string {
 		t.Helper()
 		data := cli(0, "--session", session, "--async", "--json", "echo SECRET_OUTPUT; sleep 15")
@@ -146,6 +213,12 @@ func TestCommandLifecycleSSH(t *testing.T) {
 	}
 	if msg := cli(1, "command", "status", "invalid"); !strings.Contains(msg, "已失效") {
 		t.Fatal(msg)
+	}
+	if got := status(b.SessionID).Identity; got.Status != "unknown" || got.Hostname != "" || len(got.IPs) != 0 {
+		t.Fatalf("断线后保留旧身份: %+v", got)
+	}
+	if got := cli(1, "--session", b.SessionID, "--expect-host", identity.Hostname, reject); !strings.Contains(got, "未发送") {
+		t.Fatal(got)
 	}
 	t.Log("异步受理、会话关闭、已完成记录保留、断线、失效 ID 通过")
 }

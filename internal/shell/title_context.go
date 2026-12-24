@@ -7,9 +7,11 @@ import (
 	"os/user"
 	"strings"
 	"unicode/utf8"
+
+	"whos-typing/internal/hostidentity"
 )
 
-const maxTitleMarker = 8192
+const maxTitleMarker = 12288
 
 // TitleContext 是最近确认的 Shell 上下文。
 type TitleContext struct {
@@ -56,6 +58,9 @@ func (s *Session) markTitleUnknown() {
 	value := s.titleContext
 	value.Unknown = true
 	s.setTitleContext(value)
+	if s.remote != nil {
+		s.remote.clearIdentity()
+	}
 }
 
 func decodeTitleContext(mark string) (TitleContext, bool) {
@@ -87,9 +92,17 @@ func titlePrompt(mark string, fish bool) string {
 			`set -l wt_d (printf '%s' "$PWD" | command base64 2>/dev/null | command tr -d '\n' 2>/dev/null); ` +
 			`printf '` + mark + `M:%s:%s:%s\037' "$wt_u" "$wt_h" "$wt_d"; `
 	}
-	return `local wt_user wt_host wt_u wt_h wt_d; wt_user=$(command id -un 2>/dev/null); wt_host=$(command hostname 2>/dev/null); ` +
+	return bashTitlePrompt(mark+"M", "")
+}
+
+func bashTitlePrompt(mark, encodedIPs string) string {
+	suffix, extra := "", ""
+	if encodedIPs != "" {
+		suffix, extra = ":%s", " "+encodedIPs
+	}
+	return `local wt_user wt_host wt_u wt_h wt_d; wt_user=$(command id -un 2>/dev/null); wt_host=$(` + hostidentity.HostnameShell + `); ` +
 		`wt_u=$(printf '%s' "$wt_user" | command base64 2>/dev/null | command tr -d '\n' 2>/dev/null); ` +
 		`wt_h=$(printf '%s' "$wt_host" | command base64 2>/dev/null | command tr -d '\n' 2>/dev/null); ` +
 		`wt_d=$(printf '%s' "$PWD" | command base64 2>/dev/null | command tr -d '\n' 2>/dev/null); ` +
-		`printf '` + mark + `M:%s:%s:%s\037' "$wt_u" "$wt_h" "$wt_d"; `
+		`builtin printf '` + mark + `:%s:%s:%s` + suffix + `\037' "$wt_u" "$wt_h" "$wt_d"` + extra + `; `
 }

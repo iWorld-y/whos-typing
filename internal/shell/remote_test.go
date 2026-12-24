@@ -39,8 +39,7 @@ func remoteFixtureWithShell(t *testing.T, shellPath string) *fixture {
 	t.Helper()
 	f := newFixture(t, shellPath)
 	path := filepath.Join(f.s.command.Dir, "mock-ssh")
-	script := `#!/bin/sh
-printf 'WT_MENU>'
+	script := `printf 'WT_MENU>'
 IFS= read -r selection
 printf 'WT_PASSWORD>'
 IFS= read -r password
@@ -49,10 +48,10 @@ PS1='WT_REMOTE_PROMPT> '
 export PS1
 exec /bin/bash --noprofile --norc -i
 `
-	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+	if err := os.WriteFile(path, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.s.Write([]byte("./mock-ssh\r")); err != nil {
+	if _, err := f.s.Write([]byte("/bin/sh ./mock-ssh\r")); err != nil {
 		t.Fatal(err)
 	}
 	waitText(t, f, "WT_MENU>")

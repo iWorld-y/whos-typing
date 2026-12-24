@@ -59,6 +59,7 @@ func (s *ManagedSession) setControl(owner ControlOwner) {
 			s.finishPasteLocked(r, control.ErrPasteUnknown)
 		}
 	}
+	s.identityProbe = nil
 	s.owner = owner
 	if s.onControl != nil {
 		s.onControl(owner)
@@ -96,7 +97,7 @@ func (s *ManagedSession) ReturnControl() error {
 	if s.owner != ControlHumanTakeover {
 		return errors.New("终端当前没有由人类接管")
 	}
-	if !s.humanPrompt || s.dirty || s.pending != 0 || s.active != nil || s.paste != nil || len(s.unconfirmed) != 0 {
+	if !s.humanPrompt || s.dirty || s.pending != 0 || s.active != nil || s.identityProbe != nil || s.paste != nil || len(s.unconfirmed) != 0 {
 		return errors.New("终端尚未就绪，请完成当前输入或等待前台程序")
 	}
 	s.humanPrompt = false
@@ -119,7 +120,7 @@ func (s *ManagedSession) ReleaseControl() error {
 	if len(s.unconfirmed) != 0 {
 		return errors.New("此前命令结果未知，请在目标窗格接管并等待完成通知")
 	}
-	if s.active != nil || s.paste != nil {
+	if s.active != nil || s.identityProbe != nil || s.paste != nil {
 		return errors.New("命令仍在执行，请等待终端空闲后再交还")
 	}
 	s.stopIdle()
@@ -160,7 +161,8 @@ func (s *ManagedSession) SessionDiagnostic() control.Diagnostic {
 	case state == "running":
 		action = "等待当前命令完成，或在目标窗格接管"
 	}
-	return control.Diagnostic{Control: owner, Remote: state, Unknown: unknown, SuggestedAction: action, Available: true}
+	identity := s.sessionIdentityLocked()
+	return control.Diagnostic{Identity: &identity, Control: owner, Remote: state, Unknown: unknown, SuggestedAction: action, Available: true}
 }
 
 // TitleContext 返回最近确认的远端上下文。
@@ -226,7 +228,7 @@ func (s *ManagedSession) armIdle() {
 			return
 		}
 		s.idleCancel = nil
-		if !s.bashReady || s.active != nil || s.paste != nil || s.dirty || s.pending != 0 || len(s.unconfirmed) != 0 {
+		if !s.bashReady || s.active != nil || s.identityProbe != nil || s.paste != nil || s.dirty || s.pending != 0 || len(s.unconfirmed) != 0 {
 			return
 		}
 		s.stopIdle()
