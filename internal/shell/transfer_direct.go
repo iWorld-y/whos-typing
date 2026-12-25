@@ -65,11 +65,20 @@ const (
 	intentOther
 )
 
-// directIntentTracker 仅用有限状态机识别人工提交的 rz / sz 前缀，绝不缓存完整输入行、参数或口令。
+// directIntentTracker 仅用有限状态机识别人工提交的 rz / sz 前缀及参数尾部的可确认编辑长度，
+// 绝不缓存完整输入行、参数内容或口令。
 type directIntentTracker struct {
-	state     directIntentState
-	pasting   bool
-	pasteMark []byte
+	state         directIntentState
+	argsLen       int  // 进入 intentRZArgs/intentSZArgs 后已确认的字符长度（含首个分隔符，不存内容）
+	argsUncertain bool // 出现 Tab 等无法确认长度的输入后，遇到退格保守退回 intentOther
+	pasting       bool
+	pasteMark     []byte
+}
+
+func (t *directIntentTracker) reset(st directIntentState) {
+	t.state = st
+	t.argsLen = 0
+	t.argsUncertain = false
 }
 
 type directArmedWindow struct {
@@ -144,12 +153,12 @@ func (s *Session) wakeReadLocked() {
 
 func (s *Session) trackDirectIntentLocked(p []byte) {
 	if s.remote != nil || s.closed || s.onDirectTransfer == nil || s.active != nil || s.queued != nil || s.transfer != nil || s.direct != nil || s.paste != nil {
-		s.directIntent.state = intentEmpty
+		s.directIntent.reset(intentEmpty)
 		return
 	}
 	if tty, ok := s.pasteTermios(); ok && tty.Lflag&syscall.ICANON != 0 && tty.Lflag&syscall.ECHO == 0 {
 		// 密码或隐藏输入状态绝不记录也不触发握手等待。
-		s.directIntent.state = intentOther
+		s.directIntent.reset(intentOther)
 		return
 	}
 	if match := kittyKey.FindSubmatch(p); !s.directIntent.pasting && len(s.directIntent.pasteMark) == 0 && len(match) != 0 {
@@ -160,16 +169,16 @@ func (s *Session) trackDirectIntentLocked(p []byte) {
 		}
 		if code == 13 && mods == 1 {
 			s.commitDirectIntentLocked()
-		} else if mods == 1 && code >= 32 && code <= 126 {
+		} else if mods == 1 && ((code >= 32 && code <= 126) || code == 127 || code == 8) {
 			s.stepDirectIntentByteLocked(byte(code))
 		} else {
-			s.directIntent.state = intentOther
+			s.directIntent.reset(intentOther)
 		}
 		return
 	}
 	for _, b := range p {
 		if b == '\x1b' || len(s.directIntent.pasteMark) != 0 {
-			s.directIntent.state = intentOther
+			s.directIntent.reset(intentOther)
 			s.directIntent.pasteMark = append(s.directIntent.pasteMark, b)
 			mark := "\x1b[200~"
 			if s.directIntent.pasting {
@@ -189,7 +198,7 @@ func (s *Session) trackDirectIntentLocked(p []byte) {
 			continue
 		}
 		if s.directIntent.pasting {
-			s.directIntent.state = intentOther
+			s.directIntent.reset(intentOther)
 			continue
 		}
 		s.stepDirectIntentByteLocked(b)
@@ -201,68 +210,116 @@ func (s *Session) stepDirectIntentByteLocked(b byte) {
 	case '\r', '\n':
 		s.commitDirectIntentLocked()
 	case 0x03, 0x15: // Ctrl+C / Ctrl+U 清空行
-		s.directIntent.state = intentEmpty
+		s.directIntent.reset(intentEmpty)
 		s.clearDirectArmedLocked()
-	case 0x04, 0x17: // Ctrl+D / Ctrl+W
-		s.directIntent.state = intentOther
-	case 0x7f, 0x08: // Backspace
+	case 0x7f, 0x08: // Backspace / DEL
 		switch s.directIntent.state {
+		case intentEmpty:
+			// 空行退格保持空行状态
 		case intentR, intentS:
-			s.directIntent.state = intentEmpty
+			s.directIntent.reset(intentEmpty)
 		case intentRZ:
-			s.directIntent.state = intentR
+			s.directIntent.reset(intentR)
 		case intentSZ:
-			s.directIntent.state = intentS
+			s.directIntent.reset(intentS)
+		case intentRZArgs:
+			if s.directIntent.argsUncertain || s.directIntent.argsLen <= 0 {
+				s.directIntent.reset(intentOther)
+			} else {
+				s.directIntent.argsLen--
+				if s.directIntent.argsLen == 0 {
+					s.directIntent.reset(intentRZ)
+				}
+			}
+		case intentSZArgs:
+			if s.directIntent.argsUncertain || s.directIntent.argsLen <= 0 {
+				s.directIntent.reset(intentOther)
+			} else {
+				s.directIntent.argsLen--
+				if s.directIntent.argsLen == 0 {
+					s.directIntent.reset(intentSZ)
+				}
+			}
 		default:
-			s.directIntent.state = intentOther
+			s.directIntent.reset(intentOther)
 		}
-	case ' ', '\t':
+	case ' ':
 		switch s.directIntent.state {
 		case intentEmpty:
 			// 忽略前导空白
 		case intentRZ:
 			s.directIntent.state = intentRZArgs
+			s.directIntent.argsLen = 1
+			s.directIntent.argsUncertain = false
 		case intentSZ:
 			s.directIntent.state = intentSZArgs
+			s.directIntent.argsLen = 1
+			s.directIntent.argsUncertain = false
 		case intentRZArgs, intentSZArgs:
-			// 参数阶段继续保留，不保存参数内容
+			// 参数阶段仅计数，不保存内容
+			s.directIntent.argsLen++
 		default:
-			s.directIntent.state = intentOther
+			s.directIntent.reset(intentOther)
+		}
+	case '\t':
+		switch s.directIntent.state {
+		case intentEmpty:
+			// 忽略前导空白
+		case intentRZ:
+			s.directIntent.state = intentRZArgs
+			s.directIntent.argsLen = 0
+			s.directIntent.argsUncertain = true
+		case intentSZ:
+			s.directIntent.state = intentSZArgs
+			s.directIntent.argsLen = 0
+			s.directIntent.argsUncertain = true
+		case intentRZArgs, intentSZArgs:
+			// Tab 可能触发补全，无法可靠确认编辑长度，后续退格保守失效
+			s.directIntent.argsUncertain = true
+		default:
+			s.directIntent.reset(intentOther)
 		}
 	default:
 		switch s.directIntent.state {
 		case intentEmpty:
 			switch b {
 			case 'r':
-				s.directIntent.state = intentR
+				s.directIntent.reset(intentR)
 			case 's':
-				s.directIntent.state = intentS
+				s.directIntent.reset(intentS)
 			default:
-				s.directIntent.state = intentOther
+				s.directIntent.reset(intentOther)
 			}
 		case intentR:
 			if b == 'z' {
-				s.directIntent.state = intentRZ
+				s.directIntent.reset(intentRZ)
 			} else {
-				s.directIntent.state = intentOther
+				s.directIntent.reset(intentOther)
 			}
 		case intentS:
 			if b == 'z' {
-				s.directIntent.state = intentSZ
+				s.directIntent.reset(intentSZ)
 			} else {
-				s.directIntent.state = intentOther
+				s.directIntent.reset(intentOther)
 			}
 		case intentRZArgs, intentSZArgs:
-			// 参数字符仅维持状态，绝不记录内容
+			// 仅跟踪行尾可确认的字符长度，绝不记录参数内容；控制字符或非法字节保守失效。
+			if (b >= 0x20 && b <= 0x7e) || (b >= 0xc2 && b <= 0xf4) {
+				s.directIntent.argsLen++
+			} else if b >= 0x80 && b <= 0xbf {
+				// UTF-8 续字节不重复计入字符数
+			} else {
+				s.directIntent.reset(intentOther)
+			}
 		default:
-			s.directIntent.state = intentOther
+			s.directIntent.reset(intentOther)
 		}
 	}
 }
 
 func (s *Session) commitDirectIntentLocked() {
 	st := s.directIntent.state
-	s.directIntent.state = intentEmpty
+	s.directIntent.reset(intentEmpty)
 	if s.remote != nil || s.closed || s.onDirectTransfer == nil || s.active != nil || s.queued != nil || s.transfer != nil || s.direct != nil || s.paste != nil {
 		return
 	}

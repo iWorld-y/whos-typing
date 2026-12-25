@@ -699,3 +699,317 @@ func TestDirectHandshakeSniffingAndIntentGuards(t *testing.T) {
 		}, "root@split-can:~# ")
 	})
 }
+
+func TestDirectIntentArgsBackspaceEditing(t *testing.T) {
+	newHarness := func(t *testing.T) (*Session, chan DirectTransferOffer) {
+		t.Helper()
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wFile, err := pollableMaster(wPipe)
+		if err != nil {
+			_ = rPipe.Close()
+			_ = wPipe.Close()
+			t.Fatal(err)
+		}
+		// 后台持续排空模拟 PTY 写入，避免管道缓冲满阻塞测试，退出时先关写端再回收。
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			buf := make([]byte, 256)
+			for {
+				if _, rErr := rPipe.Read(buf); rErr != nil {
+					return
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			_ = wFile.Close()
+			_ = rPipe.Close()
+			select {
+			case <-drainDone:
+			case <-time.After(2 * time.Second):
+			}
+		})
+
+		offers := make(chan DirectTransferOffer, 4)
+		s := &Session{
+			pty:      wFile,
+			token:    "loctok",
+			marker:   []byte("\x1eWT:loctok:"),
+			initSeen: true,
+			owner:    ControlHuman,
+			send:     func([]byte) {},
+		}
+		s.SetDirectTransferHandler(func(o DirectTransferOffer) {
+			offers <- o
+		})
+		return s, offers
+	}
+
+	writePerByte := func(t *testing.T, s *Session, seq []byte) {
+		t.Helper()
+		for i := range seq {
+			if _, err := s.Write(seq[i : i+1]); err != nil {
+				t.Fatalf("写入第 %d 字节失败: %v", i, err)
+			}
+		}
+	}
+
+	expectNoOffer := func(t *testing.T, offers <-chan DirectTransferOffer, msg string) {
+		t.Helper()
+		select {
+		case o := <-offers:
+			t.Fatalf("%s: 意外触发选择弹窗: %+v", msg, o)
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+
+	zrinit := buildHexHeader(1, [4]byte{})
+	zrqinit := buildHexHeader(0, [4]byte{})
+	badCRC := []byte("**\x18B0000000000ffff\r\n\x11")
+
+	t.Run("sz_per_byte_DEL_correction_triggers_once_and_rejects_wrong_handshake", func(t *testing.T) {
+		s, offers := newHarness(t)
+		// 复现实测路径：逐字输入 "sz dsh.pnx" + DEL + "g" + Enter。
+		writePerByte(t, s, append([]byte("sz dsh.pnx"), 0x7f, 'g', '\r'))
+
+		// 错误方向握手（ZRINIT）和坏 CRC 均不得触发。
+		s.feedOutput(zrinit)
+		s.feedOutput(badCRC)
+		expectNoOffer(t, offers, "sz 纠错后错误握手或坏 CRC 不得触发")
+		s.mu.Lock()
+		s.parsed = nil
+		s.mu.Unlock()
+
+		// 合法 ZRQINIT 分片到达并重发：只触发一次 download，且不向终端泄漏协议字节。
+		s.feedOutput(zrqinit[:6])
+		s.feedOutput(zrqinit[6:14])
+		s.feedOutput(zrqinit[14:])
+		s.feedOutput(zrqinit)
+
+		var got DirectTransferOffer
+		select {
+		case got = <-offers:
+			if got.Direction != "download" || got.Token == "" {
+				t.Fatalf("退格纠错后触发事件异常: %+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("sz dsh.pnx + DEL + g + Enter 后未触发下载选择")
+		}
+		expectNoOffer(t, offers, "重发 ZRQINIT 不得重复弹窗")
+
+		s.mu.Lock()
+		screen := string(s.parsed)
+		s.mu.Unlock()
+		if strings.Contains(screen, "\x18B00") {
+			t.Fatalf("有效 ZRQINIT 握手帧泄漏到终端显示: %q", screen)
+		}
+		s.CancelDirectOffer(got.Token)
+	})
+
+	t.Run("sz_consecutive_backspaces_BS_and_kitty_DEL", func(t *testing.T) {
+		cases := []struct {
+			name string
+			send func(t *testing.T, s *Session)
+		}{
+			{
+				name: "consecutive_DEL_in_args",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("sz dsh.pnx"), 0x7f, 0x7f, 0x7f, 'p', 'n', 'g', '\r'))
+				},
+			},
+			{
+				name: "BS_0x08_in_args",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("sz dsh.pnx"), 0x08, 'g', '\r'))
+				},
+			},
+			{
+				name: "utf8_arg_then_ASCII_DEL",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("sz 样本.pnx"), 0x7f, 'g', '\r'))
+				},
+			},
+			{
+				name: "kitty_DEL_and_Enter",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, []byte("sz dsh.pnx"))
+					if _, err := s.Write([]byte("\x1b[127u")); err != nil {
+						t.Fatal(err)
+					}
+					writePerByte(t, s, []byte("g"))
+					if _, err := s.Write([]byte("\x1b[13u")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, offers := newHarness(t)
+				tc.send(t, s)
+				s.feedOutput(zrqinit)
+				select {
+				case got := <-offers:
+					if got.Direction != "download" {
+						t.Fatalf("方向不符: %+v", got)
+					}
+					s.CancelDirectOffer(got.Token)
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s 未触发下载选择", tc.name)
+				}
+				expectNoOffer(t, offers, tc.name+" 只能触发一次")
+			})
+		}
+	})
+
+	t.Run("delete_separator_to_unrelated_and_recover_on_next_line", func(t *testing.T) {
+		unrelated := []struct {
+			name string
+			seq  []byte
+		}{
+			{
+				name: "sz_space_a_del_del_x_becomes_szx",
+				seq:  append([]byte("sz a"), 0x7f, 0x7f, 'x', '\r'),
+			},
+			{
+				name: "sz_space_a_3del_h_becomes_sh",
+				seq:  append([]byte("sz a"), 0x7f, 0x7f, 0x7f, 'h', '\r'),
+			},
+			{
+				name: "sz_space_a_4del_echo_hi",
+				seq:  append([]byte("sz a"), 0x7f, 0x7f, 0x7f, 0x7f, 'e', 'c', 'h', 'o', ' ', 'h', 'i', '\r'),
+			},
+			{
+				name: "sz_utf8_del_del_x_becomes_szx",
+				seq:  append([]byte("sz 样"), 0x7f, 0x7f, 'x', '\r'),
+			},
+			{
+				name: "rz_space_a_del_del_x_becomes_rzx",
+				seq:  append([]byte("rz a"), 0x7f, 0x7f, 'x', '\r'),
+			},
+		}
+
+		for _, tc := range unrelated {
+			t.Run(tc.name, func(t *testing.T) {
+				s, offers := newHarness(t)
+				writePerByte(t, s, tc.seq)
+				s.feedOutput(zrqinit)
+				s.feedOutput(zrinit)
+				expectNoOffer(t, offers, tc.name+" 改成无关命令后不得触发")
+
+				// 下一行正常输入 sz dsh.png 必须恢复正常触发且只触发一次。
+				writePerByte(t, s, []byte("sz dsh.png\r"))
+				s.feedOutput(zrqinit)
+				select {
+				case got := <-offers:
+					if got.Direction != "download" {
+						t.Fatalf("下一行 sz 方向不符: %+v", got)
+					}
+					s.CancelDirectOffer(got.Token)
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s 后下一行 sz dsh.png 未触发下载选择", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("rz_args_backspace_and_switch_command_after_clearing_prefix", func(t *testing.T) {
+		s, offers := newHarness(t)
+		// rz 带参数退格纠错 -> 仅接受 ZRINIT，拒绝 ZRQINIT。
+		writePerByte(t, s, append([]byte("rz -x"), 0x7f, 'e', '\r'))
+		s.feedOutput(zrqinit)
+		expectNoOffer(t, offers, "rz 纠错后不得接受 ZRQINIT")
+		s.feedOutput(zrinit)
+		select {
+		case got := <-offers:
+			if got.Direction != "upload" {
+				t.Fatalf("rz 参数纠错应触发 upload: %+v", got)
+			}
+			s.CancelDirectOffer(got.Token)
+		case <-time.After(2 * time.Second):
+			t.Fatal("rz -x + DEL + e + Enter 未触发上传选择")
+		}
+
+		// 清空 rz a 后改为 sz dsh.png（包含空行多按一次 DEL）-> 触发 download。
+		s2, offers2 := newHarness(t)
+		seq := append([]byte("rz a"), 0x7f, 0x7f, 0x7f, 0x7f, 0x7f)
+		seq = append(seq, []byte("sz dsh.png\r")...)
+		writePerByte(t, s2, seq)
+		s2.feedOutput(zrinit)
+		expectNoOffer(t, offers2, "改为 sz 后不得接受 ZRINIT")
+		s2.feedOutput(zrqinit)
+		select {
+		case got := <-offers2:
+			if got.Direction != "download" {
+				t.Fatalf("改输 sz 后应触发 download: %+v", got)
+			}
+			s2.CancelDirectOffer(got.Token)
+		case <-time.After(2 * time.Second):
+			t.Fatal("清空 rz 后改输 sz dsh.png 未触发下载选择")
+		}
+	})
+
+	t.Run("conservative_guards_reject_cursor_edit_tab_paste_and_unrelated_prefix", func(t *testing.T) {
+		blocked := []struct {
+			name string
+			send func(t *testing.T, s *Session)
+		}{
+			{
+				name: "arrow_left_cursor_edit",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, []byte("sz dsh.pnx"))
+					if _, err := s.Write([]byte("\x1b[D")); err != nil {
+						t.Fatal(err)
+					}
+					writePerByte(t, s, []byte("g\r"))
+				},
+			},
+			{
+				name: "ctrl_a_move_to_start",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("sz dsh.png"), 0x01, 'x', '\r'))
+				},
+			},
+			{
+				name: "ctrl_w_word_delete",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("sz dsh.pnx"), 0x17, 'g', '\r'))
+				},
+			},
+			{
+				name: "tab_completion_then_DEL",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("sz "), '\t', 0x7f, 'x', '\r'))
+				},
+			},
+			{
+				name: "bracketed_paste_sz",
+				send: func(t *testing.T, s *Session) {
+					if _, err := s.Write([]byte("\x1b[200~sz dsh.png\x1b[201~\r")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "unrelated_prefix_then_backspaces_then_sz",
+				send: func(t *testing.T, s *Session) {
+					writePerByte(t, s, append([]byte("echo "), 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 's', 'z', ' ', 'a', '\r'))
+				},
+			},
+		}
+
+		for _, tc := range blocked {
+			t.Run(tc.name, func(t *testing.T) {
+				s, offers := newHarness(t)
+				tc.send(t, s)
+				s.feedOutput(zrqinit)
+				s.feedOutput(zrinit)
+				expectNoOffer(t, offers, tc.name+" 必须保守拒绝，不得触发")
+			})
+		}
+	})
+}
