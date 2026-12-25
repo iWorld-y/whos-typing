@@ -87,6 +87,26 @@ func Run() error {
 		}
 		view.workspace = ws
 		view.openSettings = settingsWindow.open
+		view.dialogs = fileDialogHooks{
+			pickUploadFile: func(title string) (string, bool, error) {
+				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+					Parent: win, Title: title, ButtonLabel: "选择", Multiple: false,
+				})
+				if err != nil || len(paths) == 0 {
+					return "", false, err
+				}
+				return paths[0], true, nil
+			},
+			pickDownloadFile: func(title, defaultName string) (string, bool, error) {
+				p, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+					Parent: win, Title: title, DefaultPath: defaultName, ButtonLabel: "保存",
+				})
+				if err != nil || p == "" {
+					return "", false, err
+				}
+				return p, true, nil
+			},
+		}
 		if prefsErr != nil {
 			view.message = prefsErr.Error()
 		}

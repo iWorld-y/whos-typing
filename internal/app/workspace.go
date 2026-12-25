@@ -18,19 +18,21 @@ import (
 )
 
 type pane struct {
-	id, tabID string
-	initial   bool
-	target    control.Executor
-	terminal  *terminal.Terminal
-	life      *session
-	view      *controlView
-	search    paneSearch
-	paste     *panePaste
-	focus     ui.Handle
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeFn   func()
-	closeOnce sync.Once
+	id, tabID        string
+	initial          bool
+	target           control.Executor
+	terminal         *terminal.Terminal
+	life             *session
+	view             *controlView
+	search           paneSearch
+	paste            *panePaste
+	transferConfirm  *paneTransferConfirm
+	transferProgress *paneTransferProgress
+	focus            ui.Handle
+	ctx              context.Context
+	cancel           context.CancelFunc
+	closeFn          func()
+	closeOnce        sync.Once
 }
 
 func (p *pane) close() {

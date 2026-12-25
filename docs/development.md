@@ -256,6 +256,63 @@ COMMAND_ID='填入受理时返回的 command_id'
 
 执行 `python3 scripts/test-ssh-managed.py --lifecycle` 可用临时本机 sshd、独立复用连接、无窗口工作区和真实 CLI 验证超时后仅执行一次、异步、关闭及断线。此模式无需桌面焦点。
 
+## 通过 ZMODEM 传输单个文件
+
+已接入的交互式远端 Bash（`remote_attach`）支持单文件 ZMODEM 上传、下载及两台远端会话之间的本机内存复制。不新建 SSH 连接，不依赖 SFTP 或外部存储，也不修改受管 SSH（`managed_ssh`）组件协议。
+
+```mermaid
+flowchart LR
+    A["CLI 或窗格发起"] --> B["绑定会话与实时身份核验"]
+    B --> C["两端预检与 0700 临时目录"]
+    C --> D["先启接收端等待合法 ZRINIT"]
+    D --> E["再启发送端经安全过滤双向转发"]
+    E --> F{"源稳定且独立 SHA-256 一致"}
+    F -->|是| G["同文件系统原子发布"]
+    F -->|否| H["保留原文件并报未发布"]
+    G --> I["按 dev/ino 定向清理并报告结果"]
+    H --> I
+```
+
+### 依赖与权限
+
+| 方向 | 中转路径 | 发送端工具 | 接收端工具与原语 | 所需权限 |
+| --- | --- | --- | --- | --- |
+| `file upload` | `local_sz -> remote_rz` | 本机 `sz`/`lsz` | 远端 `rz`/`lrz`、SHA-256 工具、`python3` 或 GNU `ln -T`/`mv -T` | 读取本地普通文件；远端目标父目录可进入可写、可建 `0700` 临时子目录并原子发布 |
+| `file download` | `remote_sz -> local_rz` | 远端 `sz`/`lsz`、SHA-256 工具 | 本机 `rz`/`lrz` | 读取远端普通文件；本地目标父目录可写、可建 `0700` 临时子目录并原子发布 |
+| `file copy` | `源会话(sz) -> 本机内存 -> 目标会话(rz)`（本机不落盘） | 源会话 `sz`/`lsz`、SHA-256 工具 | 目标会话 `rz`/`lrz`、SHA-256 工具、`python3` 或 GNU `ln -T`/`mv -T` | 读取源端普通文件；目标父目录可进入可写、可建 `0700` 临时子目录并原子发布 |
+
+- macOS 本机可通过 Homebrew 安装 `lrzsz`（提供 `sz`/`rz`）。GUI 除 `PATH` 外还会检查 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/bin` 等受信任目录，缺失时明确指出端点，不代装软件也不自动提权。
+- 仅支持单个普通文件（含空文件）；拒绝目录、特殊文件、文件名位置的符号链接以及同一主机上的同文件误写。
+- 大小边界随工具版本受 ZMODEM 32 位偏移限制：任一端为 `lrzsz 0.12.x` 或版本未知时上限为 2 GiB - 1（2,147,483,647 字节），双端均为 `0.13.x` 时上限为 4 GiB - 1；超限在预检阶段拒绝，不截断后报成功。
+
+### CLI 用法与输出约定
+
+```sh
+./output/whos-typing-cli --session "$SESSION_ID" --expect-host app-01 file upload ./app.bin /srv/app.new
+./output/whos-typing-cli --session "$SESSION_ID" --expect-host app-01 file download /srv/app.new ./app.bin
+./output/whos-typing-cli file copy --from "$SRC_ID" /srv/app.new --to "$DST_ID" /srv/app.new --expect-from-host app-01 --expect-to-host app-02
+./output/whos-typing-cli --session "$SESSION_ID" file upload --overwrite --json ./app.bin /srv/app.new
+```
+
+- 单端上传下载必须指定完整 `--session ID`，本地相对路径按 CLI 当前工作目录转为绝对路径，远端必须为绝对文件路径且不含 `..` 或控制字符。
+- `file copy` 必须使用 `--from ID SOURCE --to ID DEST` 指定两个不同的完整会话 ID，并可用 `--expect-from-host`、`--expect-to-host` 核验两端主机。
+- 协议版本仍为 2，窗口通过 `hello.zmodem_transfer` 声明能力，并在同一控制连接受理 `file.transfer`；旧窗口拒绝传输并提示升级。
+- 阶段与字节进度写入标准错误（按源文件有效偏移计数，不累加线路转义与重传）；`--json` 时标准输出仅输出一份最终 JSON。
+- 仅在 `publish_status` 为 `published` 且 `cleanup_status` 为 `cleaned` 或 `not_needed` 时返回退出码 `0`。参数非法返回 `2`。已发布但清理异常返回 `1`，同时保留已发布的 SHA-256 凭据并提示仅检查残留临时目录。
+
+### GUI 窗格传输与安全约束
+
+- 仅当用户在窗格标题栏「传输」菜单或标签右键菜单主动选择「上传文件…」或「下载文件…」时才打开本地文件选择器，随后在目标窗格展示远端身份、两端路径与默认关闭的覆盖选项，经确认并复核绑定后才启动传输。
+- 远端输出中出现类似 ZMODEM 握手的数据时，如果没有对应的已发起传输请求，窗口不会自动读取、写入本地文件或执行对端命令；协议过滤器在转发前拦截 `ZCOMMAND`、`ZSTDERR`、多文件、路径穿越及坏 CRC 帧。
+- 传输期间锁定相关会话，暂停空闲自动交还；普通按键、粘贴和并发 CLI 命令被拒绝且不混入协议字节，文件字节不进入终端画面、滚动历史、搜索、快照或命令输出。
+- 人工点击「接管」立即停止双向自动转发并保留人工控制权，不向被接管端补发取消序列、Ctrl+C 或清理命令；若远端仍在等待，需在终端核对前台程序或使用「恢复远端接入」。
+
+### 未知结果与清理异常核对步骤
+
+1. 若 `publish_status` 为 `unknown`（发布命令发出后断线或丢失回执）：切勿自动重试或删除目标文件；登录目标终端运行 `ls -la -- <目标路径>` 与 `sha256sum -- <目标路径>`（macOS 为 `shasum -a 256`），与结果中返回的 `source_sha256` 和 `file_bytes` 逐项比对。
+2. 若 `cleanup_status` 为 `failed` 或 `unknown`：仅针对结果 `cleanup.temp_path` 与 `cleanup.request_id` 对应的单个临时目录核对并清理，切勿使用通配符删除其他目录或触碰已发布的目标文件。
+3. 若传输中途取消、断线或超时导致目标会话提示符未恢复就绪，先在 GUI 点击「接管」核对远端前台程序，再回到 Bash 空提示符并使用「恢复远端接入」。
+
 ## 检查
 
 ```sh

@@ -1,0 +1,248 @@
+// 本文件将工作区窗格与 internal/zmodem 协调器对接，实现单端及双端稳定顺序预留与传输。
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+
+	"whos-typing/internal/control"
+	"whos-typing/internal/hostidentity"
+	"whos-typing/internal/shell"
+	"whos-typing/internal/zmodem"
+)
+
+type shellRemoteAdapter struct {
+	sessionID string
+	res       *shell.TransferReservation
+}
+
+func (a *shellRemoteAdapter) SessionID() string                      { return a.sessionID }
+func (a *shellRemoteAdapter) InitialIdentity() hostidentity.Identity { return a.res.InitialIdentity() }
+func (a *shellRemoteAdapter) VerifyIdentity(ctx context.Context, expect string, requireExpectIfUnknown bool) (hostidentity.Identity, error) {
+	return a.res.VerifyIdentity(ctx, expect, requireExpectIfUnknown)
+}
+func (a *shellRemoteAdapter) CheckBound() error         { return a.res.CheckBound() }
+func (a *shellRemoteAdapter) TakenOver() bool           { return a.res.TakenOver() }
+func (a *shellRemoteAdapter) IsRemoteReady() bool       { return a.res.IsRemoteReady() }
+func (a *shellRemoteAdapter) MarkRemoteNotReady()       { a.res.MarkRemoteNotReady() }
+func (a *shellRemoteAdapter) CancelCh() <-chan struct{} { return a.res.CancelCh() }
+func (a *shellRemoteAdapter) RunRemoteCommand(ctx context.Context, cmd string, silent bool) ([]byte, int, bool, error) {
+	return a.res.RunRemoteCommand(ctx, cmd, silent)
+}
+func (a *shellRemoteAdapter) StartDemux(nonce string, expectFrame uint8) (zmodem.DemuxReader, error) {
+	return a.res.StartDemux(nonce, expectFrame)
+}
+func (a *shellRemoteAdapter) StopDemux() { a.res.StopDemux() }
+func (a *shellRemoteAdapter) WriteTransfer(ctx context.Context, p []byte) error {
+	return a.res.WriteTransfer(ctx, p)
+}
+func (a *shellRemoteAdapter) WriteTransferCancel(ctx context.Context) error {
+	return a.res.WriteTransferCancel(ctx)
+}
+
+type transferSessionProvider interface {
+	TransferShellSession() *shell.Session
+}
+
+func (c controller) TransferShellSession() *shell.Session { return c.Session }
+
+// SupportsZmodemTransfer 声明窗口支持协议版本 2 的 ZMODEM 单文件传输能力。
+func (w *workspace) SupportsZmodemTransfer() bool { return true }
+
+// TransferFile 处理来自本地控制 socket 的单文件上传、下载或跨会话内存复制请求。
+func (w *workspace) TransferFile(ctx context.Context, req control.TransferRequest, emit func(control.TransferEvent) error) control.TransferResult {
+	return w.runTransferWithBinding(ctx, req, true, nil, nil, emit)
+}
+
+func (w *workspace) resolveTransferPaneLocked(id string) (*pane, *shell.Session, error) {
+	if id == "" {
+		return nil, nil, errors.New("必须指定完整会话 ID")
+	}
+	p := w.panes[id]
+	if p == nil {
+		return nil, nil, fmt.Errorf("目标会话 %s 不存在或已关闭", id)
+	}
+	provider, ok := p.target.(transferSessionProvider)
+	if !ok || provider.TransferShellSession() == nil {
+		return nil, nil, fmt.Errorf("会话 %s 不是已接入的远端 Bash（remote_attach），不支持 ZMODEM 文件传输", id)
+	}
+	return p, provider.TransferShellSession(), nil
+}
+
+type boundEndpoint struct {
+	id   string
+	pane *pane
+	sh   *shell.Session
+	res  *shell.TransferReservation
+}
+
+func (w *workspace) runTransferWithBinding(ctx context.Context, req control.TransferRequest, fromCLI bool, expectedPane *pane, expectedBinding *shell.TransferBinding, emit func(control.TransferEvent) error) control.TransferResult {
+	failPreflight := func(ep, reason, msg, action string) control.TransferResult {
+		res := control.TransferResult{
+			Direction:       req.Direction,
+			Channel:         "zmodem",
+			Phase:           "preflight",
+			Success:         false,
+			PublishStatus:   control.PublishNotPublished,
+			CleanupStatus:   control.CleanupNotNeeded,
+			FailedEndpoint:  ep,
+			Reason:          reason,
+			Message:         msg,
+			SuggestedAction: action,
+		}
+		if !fromCLI && expectedPane != nil {
+			w.showPaneTransferResult(expectedPane, res)
+		}
+		return res
+	}
+
+	if err := control.ValidateTransferRequest(req); err != nil {
+		return failPreflight("", "invalid_request", err.Error(), "请检查会话 ID 与路径参数")
+	}
+
+	var ids []string
+	switch req.Direction {
+	case control.TransferUpload, control.TransferDownload:
+		ids = []string{req.SessionID}
+	case control.TransferCopy:
+		ids = []string{req.FromSessionID, req.ToSessionID}
+	default:
+		return failPreflight("", "invalid_request", "不支持的传输方向", "")
+	}
+
+	endpoints := make(map[string]*boundEndpoint, len(ids))
+	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		return failPreflight("", "workspace_closed", "工作区已关闭", "")
+	}
+	for _, id := range ids {
+		p, sh, err := w.resolveTransferPaneLocked(id)
+		if err != nil {
+			w.mu.Unlock()
+			return failPreflight(id, "session_unavailable", err.Error(), "请使用 session list --json 核对已接入远端 Bash 的完整会话 ID")
+		}
+		if expectedPane != nil && p != expectedPane {
+			w.mu.Unlock()
+			return failPreflight(id, "binding_changed", "目标窗格已更换或关闭，拒绝启动传输", "请在目标窗格重新核对后发起")
+		}
+		endpoints[id] = &boundEndpoint{id: id, pane: p, sh: sh}
+	}
+	w.mu.Unlock()
+
+	sortedIDs := append([]string(nil), ids...)
+	sort.Strings(sortedIDs)
+
+	var reserved []*boundEndpoint
+	rollback := func() {
+		for i := len(reserved) - 1; i >= 0; i-- {
+			reserved[i].res.Release(false)
+		}
+	}
+	for _, id := range sortedIDs {
+		ep := endpoints[id]
+		var bind *shell.TransferBinding
+		if expectedBinding != nil && len(sortedIDs) == 1 {
+			bind = expectedBinding
+		}
+		res, err := ep.sh.ReserveTransferBound("ws-transfer", fromCLI, bind)
+		if err != nil {
+			rollback()
+			return failPreflight(id, "session_busy", fmt.Sprintf("会话 %s 无法预留: %v", id, err), "请核对目标会话状态、等待当前操作结束或重新发起")
+		}
+		ep.res = res
+		reserved = append(reserved, ep)
+	}
+
+	completed := false
+	defer func() {
+		for i := len(reserved) - 1; i >= 0; i-- {
+			reserved[i].res.Release(completed)
+		}
+	}()
+	completed = true
+
+	tCtx, tCancel := context.WithCancel(ctx)
+	defer tCancel()
+
+	var cleanups []func()
+	for _, ep := range reserved {
+		if ep.pane.ctx != nil {
+			stop := context.AfterFunc(ep.pane.ctx, tCancel)
+			cleanups = append(cleanups, func() { stop() })
+		}
+		ep.res.OnAbort(func(reason string, takenOver bool) {
+			tCancel()
+		})
+	}
+	defer func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}()
+
+	progressState := newPaneTransferProgress(req.Direction, tCancel)
+	w.attachPaneProgress(reserved, progressState)
+
+	forwardEmit := func(ev control.TransferEvent) error {
+		progressState.applyEvent(ev)
+		w.notifyUI()
+		if emit != nil {
+			return emit(ev)
+		}
+		return nil
+	}
+
+	coord := zmodem.Coordinator{}
+	var result control.TransferResult
+	switch req.Direction {
+	case control.TransferUpload:
+		ep := endpoints[req.SessionID]
+		result = coord.Upload(tCtx, req, &shellRemoteAdapter{sessionID: ep.id, res: ep.res}, forwardEmit)
+	case control.TransferDownload:
+		ep := endpoints[req.SessionID]
+		result = coord.Download(tCtx, req, &shellRemoteAdapter{sessionID: ep.id, res: ep.res}, forwardEmit)
+	case control.TransferCopy:
+		src := endpoints[req.FromSessionID]
+		dst := endpoints[req.ToSessionID]
+		result = coord.Copy(tCtx, req,
+			&shellRemoteAdapter{sessionID: src.id, res: src.res},
+			&shellRemoteAdapter{sessionID: dst.id, res: dst.res},
+			forwardEmit,
+		)
+	}
+
+	progressState.finish(result)
+	w.notifyUI()
+	return result
+}
+
+func (w *workspace) showPaneTransferResult(p *pane, res control.TransferResult) {
+	st := newPaneTransferProgress(res.Direction, nil)
+	st.finish(res)
+	w.mu.Lock()
+	if p != nil && w.panes[p.id] == p {
+		p.transferProgress = st
+	}
+	w.mu.Unlock()
+	w.notifyUI()
+}
+
+func (w *workspace) notifyUI() {
+	if w.notify != nil {
+		w.notify(false)
+	}
+}
+
+func (w *workspace) attachPaneProgress(endpoints []*boundEndpoint, st *paneTransferProgress) {
+	w.mu.Lock()
+	for _, ep := range endpoints {
+		if w.panes[ep.id] == ep.pane {
+			ep.pane.transferProgress = st
+		}
+	}
+	w.mu.Unlock()
+	w.notifyUI()
+}
