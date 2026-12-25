@@ -80,6 +80,14 @@ func (s *Session) TakeOver() {
 		}
 		s.setControl(ControlHumanTakeover)
 		s.attachActivity.busy++
+		if s.transfer != nil {
+			if s.remote == s.transfer.remote && s.remote != nil {
+				s.remote.ready = false
+				s.remote.clearIdentity()
+			}
+			s.abortTransferLocked("终端已由人类接管", true)
+			s.parsed = append(s.parsed, []byte("\r\n[已人工接管：文件传输已停止，请核对远端前台程序状态]\r\n")...)
+		}
 		if r := s.queued; r != nil {
 			s.queued = nil
 			s.finish(r, 1, errors.New("终端已由人类接管，排队命令未执行"))
@@ -125,7 +133,7 @@ func (s *Session) ReturnControl() error {
 	if r := s.remote; r != nil {
 		ready = !r.attaching && r.ready && len(r.idleOutput) == 0 && !r.dirty && r.pending == 0 && r.orphan == nil
 	}
-	if !ready || s.queued != nil || s.active != nil || len(s.unconfirmed) != 0 {
+	if !ready || s.queued != nil || s.active != nil || s.transfer != nil || len(s.unconfirmed) != 0 {
 		if s.remote != nil && s.canRecoverRemote() == nil {
 			return ErrRemoteNotReady
 		}
@@ -147,7 +155,7 @@ func (s *Session) ReleaseControl() error {
 		return errors.New("终端已由人类接管，请等待交还 Agent")
 	}
 	unknown := len(s.unconfirmed) != 0 || (s.remote != nil && s.remote.orphan != nil && !s.remote.orphan.finished)
-	busy := s.queued != nil || s.active != nil || s.paste != nil
+	busy := s.queued != nil || s.active != nil || s.paste != nil || s.transfer != nil
 	if s.remote != nil && (unknown || (!busy && !s.remote.ready && !s.remote.attaching)) {
 		return errors.New("远端状态未同步或结果未知，请接管后使用恢复远端接入")
 	}
@@ -213,7 +221,7 @@ func (s *Session) armIdle() {
 }
 
 func (s *Session) idleReady() bool {
-	if s.queued != nil || s.active != nil || s.paste != nil || len(s.unconfirmed) != 0 {
+	if s.queued != nil || s.active != nil || s.paste != nil || s.transfer != nil || len(s.unconfirmed) != 0 {
 		return false
 	}
 	if r := s.remote; r != nil {
@@ -240,7 +248,7 @@ func (s *Session) confirmFinished(r *request) {
 // blocksHumanInput 由持有 s.mu 的调用方调用。
 func (s *Session) blocksHumanInput() bool {
 	return s.owner == ControlAgent || (s.owner != ControlHumanTakeover &&
-		(s.active != nil || (s.remote != nil && s.remote.attaching && s.remote.injected)))
+		(s.active != nil || s.transfer != nil || (s.remote != nil && s.remote.attaching && s.remote.injected)))
 }
 
 // humanForegroundInput 由持有 s.mu 的调用方调用。
@@ -279,9 +287,11 @@ func (s *Session) SessionDiagnostic() control.Diagnostic {
 	currentUnknown := len(s.unconfirmed) != 0 || (s.remote != nil && s.remote.orphan != nil && s.remote.orphan.identityProbe == nil && !s.remote.orphan.finished)
 	unknown := s.unknownHistory || currentUnknown
 	action := "none"
-	busy := s.queued != nil || s.active != nil
+	busy := s.queued != nil || s.active != nil || s.transfer != nil
 	if s.remote != nil && (currentUnknown || (!busy && !s.remote.ready && !s.remote.attaching)) {
 		action = "接管终端并使用恢复远端接入"
+	} else if s.transfer != nil {
+		action = "等待当前文件传输完成"
 	} else if busy {
 		action = "等待当前命令完成"
 	}

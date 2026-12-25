@@ -2,6 +2,7 @@
 package shell
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -23,8 +24,12 @@ import (
 type request struct {
 	verifiedRemote     bool
 	identityProbe      *remoteIdentityProbe
+	transfer           *transferSession
+	transferCtx        context.Context
+	transferSilent     bool
 	tracking           *control.Command
 	sent               bool
+	writeStarted       bool // 传输命令已通过写锁内最终复核并进入 PTY Write，取消时必须按结果未知处理。
 	barrier            []byte
 	command            string
 	source             string
@@ -66,43 +71,46 @@ type Session struct {
 	exited       chan struct{}
 	exitCode     int
 
-	mu                  sync.Mutex
-	writeMu             sync.Mutex
-	send                func([]byte)
-	onState             func(bool)
-	owner               ControlOwner
-	onControl           func(ControlOwner)
-	titleContext        TitleContext
-	localTitle          *TitleContext
-	onTitle             func()
-	idleStarted         time.Time
-	idleVersion         uint64
-	idleCancel          func()
-	idleNow             func() time.Time
-	idleAfter           func(time.Duration, func()) func()
-	initial             bool
-	ready               bool
-	dirty               bool
-	pending             int
-	keys                uint64
-	submitted           uint64
-	queued              *request
-	active              *request
-	localOrphan         *request
-	unconfirmed         map[*request]struct{}
-	unknownHistory      bool
-	inputBlocked        bool
-	paste               *pasteRequest
-	pasteSequence       uint64
-	pasteOutputPending  chan struct{}
-	foregroundEditGroup int
-	foregroundEdit      bool
-	attachActivity      attachActivity
-	attachHumanWrites   int
-	remote              *remoteSession
-	retired             []*remoteSession
-	closed              bool
-	closeOnce           sync.Once
+	mu                   sync.Mutex
+	writeMu              sync.Mutex
+	send                 func([]byte)
+	onState              func(bool)
+	owner                ControlOwner
+	onControl            func(ControlOwner)
+	titleContext         TitleContext
+	localTitle           *TitleContext
+	onTitle              func()
+	idleStarted          time.Time
+	idleVersion          uint64
+	idleCancel           func()
+	idleNow              func() time.Time
+	idleAfter            func(time.Duration, func()) func()
+	initial              bool
+	ready                bool
+	dirty                bool
+	pending              int
+	keys                 uint64
+	submitted            uint64
+	queued               *request
+	active               *request
+	localOrphan          *request
+	unconfirmed          map[*request]struct{}
+	unknownHistory       bool
+	inputBlocked         bool
+	transferInputBlocked bool
+	transfer             *transferSession
+	drainingDemux        *transferDemux
+	paste                *pasteRequest
+	pasteSequence        uint64
+	pasteOutputPending   chan struct{}
+	foregroundEditGroup  int
+	foregroundEdit       bool
+	attachActivity       attachActivity
+	attachHumanWrites    int
+	remote               *remoteSession
+	retired              []*remoteSession
+	closed               bool
+	closeOnce            sync.Once
 }
 
 // New 启动用户登录 Shell；dir 用于存放本次会话的临时文件。
@@ -332,6 +340,8 @@ func (s *Session) onEnd() {
 		s.remote.clearIdentity()
 	}
 	s.invalidatePaste(errors.New("目标窗格已关闭"))
+	s.abortTransferLocked("终端会话已结束", false)
+	s.clearDrainingDemuxLocked()
 	if s.remote != nil && s.remote.attaching {
 		s.failAttach(s.remote, errors.New("终端会话已结束，远端接入未完成"))
 	}
@@ -356,6 +366,8 @@ func (s *Session) Close() error {
 		s.closed = true
 		s.closeTracking()
 		s.invalidatePaste(errors.New("目标窗格已关闭"))
+		s.abortTransferLocked("目标窗格已关闭", false)
+		s.clearDrainingDemuxLocked()
 		s.stopIdle()
 		s.mu.Unlock()
 		err = s.pty.Close()

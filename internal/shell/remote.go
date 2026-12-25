@@ -88,10 +88,11 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 			s.mu.Unlock()
 			return err
 		}
+		s.clearDrainingDemuxLocked()
 	}
-	if s.paste != nil || (!recovery && (s.active != nil || s.queued != nil)) || (s.remote != nil && (s.remote.attaching || (!recovery && s.remote.ready))) {
+	if s.paste != nil || s.transfer != nil || (!recovery && (s.active != nil || s.queued != nil)) || (s.remote != nil && (s.remote.attaching || (!recovery && s.remote.ready))) {
 		s.mu.Unlock()
-		return attachBusy("终端正在执行命令、处理粘贴或已有远端接入")
+		return attachBusy("终端正在执行命令、处理粘贴、传输文件或已有远端接入")
 	}
 	if stable != nil || recovery {
 		state, err := s.attachState(stable, recovery)
@@ -542,6 +543,10 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		}
 		remote.ready = false
 		remote.clearIdentity()
+		if s.transfer != nil && s.transfer.remote == remote {
+			s.abortTransferLocked("远端 Bash 已退出", false)
+		}
+		s.clearDrainingDemuxForRemoteLocked(remote)
 		if r := remote.orphan; r != nil {
 			r.tracking.Unknown("远端接入已失效，命令结果未知")
 		}
@@ -661,7 +666,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		return true
 	case mark == "S":
 		if r := s.active; r != nil && r.remoteBinding == remote {
-			if r.identityProbe == nil {
+			if r.identityProbe == nil && !r.transferSilent {
 				command := strings.ReplaceAll(r.command, "\n", "\r\n")
 				s.parsed = append(s.parsed, []byte("\r\n[CLI] "+command+"\r\n")...)
 			}
@@ -712,6 +717,10 @@ func (s *Session) failAttach(remote *remoteSession, err error) {
 func (s *Session) remoteDisconnected() {
 	remote := s.remote
 	remote.clearIdentity()
+	if s.transfer != nil && s.transfer.remote == remote {
+		s.abortTransferLocked("远端连接已断开", false)
+	}
+	s.clearDrainingDemuxForRemoteLocked(remote)
 	if remote.attaching {
 		if !remote.injected && remote.autoCancel != nil {
 			s.failAttach(remote, attachBusy("远端连接已结束，目标已返回外层 Shell"))

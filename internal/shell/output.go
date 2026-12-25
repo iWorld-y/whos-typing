@@ -40,8 +40,7 @@ func (s *Session) Read(p []byte) (int, error) {
 			s.notePasteOutput()
 			s.noteAttachOutput()
 			s.mu.Unlock()
-			s.readBuf = append(s.readBuf, buf[:n]...)
-			s.parse(false)
+			s.feedOutput(buf[:n])
 		}
 		if err != nil {
 			s.parse(true)
@@ -217,6 +216,13 @@ func (s *Session) emit(p []byte) {
 	}
 	if s.active != nil && !s.active.started {
 		s.parsed = append(s.parsed, terminalControl(s.active, p)...)
+		s.mu.Unlock()
+		return
+	}
+	if s.active != nil && s.active.transferSilent && !s.active.finished {
+		if r := s.active; r.started && !r.abandoned && r.err == nil {
+			s.captureOutput(r, p, false)
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -561,6 +567,10 @@ func (s *Session) captureOutput(r *request, p []byte, flush bool) {
 }
 
 func (s *Session) reportBlockedInput() {
+	if s.transferInputBlocked {
+		s.parsed = append(s.parsed, []byte("\r\n[文件传输期间终端输入已暂停，请在传输结束后重新输入]\r\n")...)
+		s.transferInputBlocked = false
+	}
 	if s.inputBlocked {
 		s.parsed = append(s.parsed, []byte("\r\n[CLI 执行期间终端输入已暂停，请在完成后重新输入]\r\n")...)
 		s.inputBlocked = false

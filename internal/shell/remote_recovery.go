@@ -24,7 +24,7 @@ func (s *Session) canRecoverRemote() error {
 	if s.owner != ControlHumanTakeover || s.remote == nil {
 		return errors.New("只有人类接管的远端会话可以重新接入")
 	}
-	if s.remote.attaching || (s.active != nil && (!s.active.remote || s.active.injecting)) || (s.remote.orphan != nil && s.remote.orphan.injecting) {
+	if s.remote.attaching || (s.transfer != nil && s.transfer.writing) || (s.active != nil && (!s.active.remote || s.active.injecting)) || (s.remote.orphan != nil && s.remote.orphan.injecting) {
 		return errors.New("命令输入仍在发送，请稍后恢复远端接入")
 	}
 	if s.remote.dirty || s.remote.pasting || len(s.remote.pasteMark) != 0 || s.keys > s.submitted {
