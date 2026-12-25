@@ -104,6 +104,10 @@ whos-typing-cli --session "$SESSION_ID" attach --remote --shell bash --auto
 
 ## ZMODEM 单文件传输
 
+如果用户只想在普通终端里手动收发，登录目标机器后可直接键入 `rz` 选择上传文件，或键入 `sz 文件` 选择接收文件夹。下载保留原文件名，遇到同名文件需确认覆盖。此方式无需接入 Bash，要求链路允许 ZMODEM 透传。上传只能确认协议发送完成，无法独立确认远端路径、落盘状态或远端 SHA-256。
+
+免接入收发由用户在 GUI 发起。Agent 不用命令执行或粘贴模拟按键来触发弹窗。用户要求 Agent 代为传输时，仍须确认目标会话已接入，按下列 CLI 流程办理。
+
 对已接入的交互式远端 Bash（`remote_attach`），可用 `file upload`、`file download` 和 `file copy` 传输单个普通文件。三种方向均复用已有会话经 ZMODEM 传输，不新建 SSH 连接，也不借用对象存储或第三台主机。
 
 ```sh
