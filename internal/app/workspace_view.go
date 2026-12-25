@@ -125,7 +125,7 @@ func (v *workspaceView) tabMenu(e ui.Element, w *workspace, tab *workspaceTab) {
 		if v.dialogs.pickUploadFile != nil && m.Item("上传文件…").Chosen() {
 			v.startPaneTransferLocked(paneID, "upload")
 		}
-		if v.dialogs.pickDownloadFile != nil && m.Item("下载文件…").Chosen() {
+		if v.dialogs.pickDownloadDir != nil && m.Item("下载文件…").Chosen() {
 			v.startPaneTransferLocked(paneID, "download")
 		}
 		if m.Item("关闭当前窗格").Chosen() {

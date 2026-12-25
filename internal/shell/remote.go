@@ -92,7 +92,7 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 		}
 		s.clearDrainingDemuxLocked()
 	}
-	if s.paste != nil || s.transfer != nil || (!recovery && (s.active != nil || s.queued != nil)) || (s.remote != nil && (s.remote.attaching || (!recovery && s.remote.ready))) {
+	if s.paste != nil || s.transfer != nil || s.direct != nil || (!recovery && (s.active != nil || s.queued != nil)) || (s.remote != nil && (s.remote.attaching || (!recovery && s.remote.ready))) {
 		s.mu.Unlock()
 		return attachBusy("终端正在执行命令、处理粘贴、传输文件或已有远端接入")
 	}
@@ -133,6 +133,7 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 	r.bootstrap = remoteBootstrap(r.token, s.onPromptTransfer != nil, tokens...)
 	s.attachActivity.busy++
 	r.activity.busy = s.attachActivity.busy
+	s.clearDirectArmedLocked()
 	s.remote = r
 	s.mu.Unlock()
 	if recovery {

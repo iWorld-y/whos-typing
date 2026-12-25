@@ -434,6 +434,14 @@ func (s *Session) feedOutput(chunk []byte) {
 				}
 				s.mu.Unlock()
 			}
+			if normal, rest, handled := s.processDirectOutput(chunk); handled {
+				if len(normal) > 0 {
+					s.readBuf = append(s.readBuf, normal...)
+					s.parse(false)
+				}
+				chunk = rest
+				continue
+			}
 			s.readBuf = append(s.readBuf, chunk...)
 			s.parse(false)
 			return
@@ -661,83 +669,131 @@ const (
 	hsInvalid
 )
 
+// parseZmodemHeaderAt 检查从 buf[0]（必为 '*'）起始是否构成合法 ZMODEM 帧头并校验 CRC 与帧类型。
+// 当 requireHexCRLF 为 true 时，ZHEX 帧头须收齐行结束符（CR+LF/0x8a 或 LF/0x8a）及可选 XON 后才放行。
+func parseZmodemHeaderAt(buf []byte, expectFrame uint8, requireHexCRLF bool) (end int, status hsScanStatus) {
+	if len(buf) == 0 || buf[0] != '*' {
+		return 0, hsInvalid
+	}
+	j := 0
+	for j < len(buf) && buf[j] == '*' {
+		j++
+		if j > 8 {
+			return 0, hsInvalid
+		}
+	}
+	if j == len(buf) {
+		return 0, hsNeedMore
+	}
+	if buf[j] != 0x18 {
+		return 0, hsInvalid
+	}
+	if j+1 >= len(buf) {
+		return 0, hsNeedMore
+	}
+	switch buf[j+1] {
+	case 'B':
+		if j < 2 {
+			return 0, hsInvalid
+		}
+		hexStart := j + 2
+		if len(buf) < hexStart+14 {
+			return 0, hsNeedMore
+		}
+		var raw [7]byte
+		if _, err := hex.Decode(raw[:], buf[hexStart:hexStart+14]); err != nil {
+			return 0, hsInvalid
+		}
+		wantCRC := uint16(raw[5])<<8 | uint16(raw[6])
+		if zmodemCRC16(raw[:5]) != wantCRC {
+			return 0, hsInvalid
+		}
+		if expectFrame != 0xff && raw[0] != expectFrame {
+			return 0, hsInvalid
+		}
+		pos := hexStart + 14
+		if !requireHexCRLF {
+			return pos, hsValid
+		}
+		if pos >= len(buf) {
+			return 0, hsNeedMore
+		}
+		switch buf[pos] {
+		case '\r':
+			pos++
+			if pos >= len(buf) {
+				return 0, hsNeedMore
+			}
+			if buf[pos] != '\n' && buf[pos] != 0x8a {
+				return 0, hsInvalid
+			}
+			pos++
+		case '\n', 0x8a:
+			pos++
+		default:
+			return 0, hsInvalid
+		}
+		if pos < len(buf) && buf[pos] == 0x11 {
+			pos++
+		}
+		return pos, hsValid
+
+	case 'A':
+		raw, consumed, ok, needMore := decodeZDLEBytes(buf[j+2:], 7)
+		if needMore {
+			return 0, hsNeedMore
+		}
+		if !ok {
+			return 0, hsInvalid
+		}
+		wantCRC := uint16(raw[5])<<8 | uint16(raw[6])
+		if zmodemCRC16(raw[:5]) != wantCRC {
+			return 0, hsInvalid
+		}
+		if expectFrame != 0xff && raw[0] != expectFrame {
+			return 0, hsInvalid
+		}
+		return j + 2 + consumed, hsValid
+
+	case 'C':
+		raw, consumed, ok, needMore := decodeZDLEBytes(buf[j+2:], 9)
+		if needMore {
+			return 0, hsNeedMore
+		}
+		if !ok {
+			return 0, hsInvalid
+		}
+		wantCRC := uint32(raw[5]) | uint32(raw[6])<<8 | uint32(raw[7])<<16 | uint32(raw[8])<<24
+		if crc32.ChecksumIEEE(raw[:5]) != wantCRC {
+			return 0, hsInvalid
+		}
+		if expectFrame != 0xff && raw[0] != expectFrame {
+			return 0, hsInvalid
+		}
+		return j + 2 + consumed, hsValid
+	default:
+		return 0, hsInvalid
+	}
+}
+
 func scanInitialZmodemHeader(buf []byte, expectFrame uint8) (start, end int, status hsScanStatus) {
 	for i := 0; i < len(buf); i++ {
 		if buf[i] != '*' {
 			continue
 		}
+		// 跳过紧跟非 ZDLE/非 '*' 的普通星号文本。
 		j := i
 		for j < len(buf) && buf[j] == '*' {
 			j++
 		}
-		if j == len(buf) {
-			return i, 0, hsNeedMore
-		}
-		if buf[j] != 0x18 {
+		if j < len(buf) && buf[j] != 0x18 {
 			continue
 		}
-		if j+1 >= len(buf) {
-			return i, 0, hsNeedMore
+		e, st := parseZmodemHeaderAt(buf[i:], expectFrame, false)
+		if st == hsInvalid && j-i < 2 && j+1 < len(buf) && buf[j+1] == 'B' {
+			continue
 		}
-		enc := buf[j+1]
-		switch enc {
-		case 'B':
-			if j-i < 2 {
-				continue
-			}
-			hexStart := j + 2
-			if len(buf) < hexStart+14 {
-				return i, 0, hsNeedMore
-			}
-			var raw [7]byte
-			if _, err := hex.Decode(raw[:], buf[hexStart:hexStart+14]); err != nil {
-				return i, 0, hsInvalid
-			}
-			wantCRC := uint16(raw[5])<<8 | uint16(raw[6])
-			if zmodemCRC16(raw[:5]) != wantCRC {
-				return i, 0, hsInvalid
-			}
-			if expectFrame != 0xff && raw[0] != expectFrame {
-				return i, 0, hsInvalid
-			}
-			return i, hexStart + 14, hsValid
-
-		case 'A':
-			raw, consumed, ok, needMore := decodeZDLEBytes(buf[j+2:], 7)
-			if needMore {
-				return i, 0, hsNeedMore
-			}
-			if !ok {
-				return i, 0, hsInvalid
-			}
-			wantCRC := uint16(raw[5])<<8 | uint16(raw[6])
-			if zmodemCRC16(raw[:5]) != wantCRC {
-				return i, 0, hsInvalid
-			}
-			if expectFrame != 0xff && raw[0] != expectFrame {
-				return i, 0, hsInvalid
-			}
-			return i, j + 2 + consumed, hsValid
-
-		case 'C':
-			raw, consumed, ok, needMore := decodeZDLEBytes(buf[j+2:], 9)
-			if needMore {
-				return i, 0, hsNeedMore
-			}
-			if !ok {
-				return i, 0, hsInvalid
-			}
-			wantCRC := uint32(raw[5]) | uint32(raw[6])<<8 | uint32(raw[7])<<16 | uint32(raw[8])<<24
-			if crc32.ChecksumIEEE(raw[:5]) != wantCRC {
-				return i, 0, hsInvalid
-			}
-			if expectFrame != 0xff && raw[0] != expectFrame {
-				return i, 0, hsInvalid
-			}
-			return i, j + 2 + consumed, hsValid
-		default:
-			return i, 0, hsInvalid
-		}
+		return i, i + e, st
 	}
 	return 0, 0, hsNeedMore
 }

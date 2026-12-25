@@ -204,6 +204,51 @@ func PreflightLocalTarget(targetPath string, overwrite bool, tool ToolInfo) (Loc
 	return prep, nil
 }
 
+// PreflightLocalTargetDir 校验本地接收文件夹为可访问非链接目录，并在其中独占创建 0700 私有临时子目录（用于免接入下载）。
+func PreflightLocalTargetDir(destDir string, tool ToolInfo) (LocalTargetPrep, error) {
+	if destDir == "" {
+		return LocalTargetPrep{}, errors.New("本地接收文件夹路径不能为空")
+	}
+	for i := 0; i < len(destDir); i++ {
+		if destDir[i] == 0 || destDir[i] < 0x20 || destDir[i] == 0x7f {
+			return LocalTargetPrep{}, errors.New("本地接收文件夹路径包含非法控制字符")
+		}
+	}
+	linfo, err := os.Lstat(destDir)
+	if err != nil {
+		return LocalTargetPrep{}, fmt.Errorf("本地接收文件夹不可访问: %w", err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
+		return LocalTargetPrep{}, fmt.Errorf("本地接收路径不是有效文件夹或为符号链接: %s", destDir)
+	}
+
+	tmpDir, err := os.MkdirTemp(destDir, ".wt-zmodem-*")
+	if err != nil {
+		return LocalTargetPrep{}, fmt.Errorf("在本地接收文件夹创建私有临时目录失败: %w", err)
+	}
+	if err := os.Chmod(tmpDir, 0700); err != nil {
+		_ = os.Remove(tmpDir)
+		return LocalTargetPrep{}, fmt.Errorf("设置私有临时目录权限失败: %w", err)
+	}
+	dinfo, err := os.Lstat(tmpDir)
+	if err != nil {
+		_ = os.Remove(tmpDir)
+		return LocalTargetPrep{}, fmt.Errorf("校验私有临时目录失败: %w", err)
+	}
+	dstat, ok := dinfo.Sys().(*syscall.Stat_t)
+	if !ok || !dinfo.IsDir() || dinfo.Mode().Perm() != 0700 || int(dstat.Uid) != os.Geteuid() {
+		_ = os.Remove(tmpDir)
+		return LocalTargetPrep{}, errors.New("私有临时目录所有者或权限不符合 0700 要求")
+	}
+	return LocalTargetPrep{
+		TempDir:    tmpDir,
+		TempDirDev: uint64(dstat.Dev),
+		TempDirIno: uint64(dstat.Ino),
+		Tool:       tool,
+		MachineID:  localMachineID(),
+	}, nil
+}
+
 // verifyLocalTempDirIdentity 复核本次记录的 0700 临时目录未被移走或替换为其他目录/链接。
 func verifyLocalTempDirIdentity(prep LocalTargetPrep) error {
 	if prep.TempDir == "" {

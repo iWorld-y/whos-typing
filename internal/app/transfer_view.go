@@ -3,7 +3,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -16,8 +18,8 @@ import (
 )
 
 type fileDialogHooks struct {
-	pickUploadFile   func(title string) (string, bool, error)
-	pickDownloadFile func(title, defaultName string) (string, bool, error)
+	pickUploadFile  func(title string) (string, bool, error)
+	pickDownloadDir func(title string) (string, bool, error)
 }
 
 // paneTransferConfirm 表示用户在窗格主动发起传输后的路径与覆盖确认状态。
@@ -25,13 +27,31 @@ type paneTransferConfirm struct {
 	pane            *pane
 	sessionID       string
 	direction       string
-	localPath       string
+	localPath       string // 上传时为所选本地单文件
+	localDir        string // 下载时为所选本地接收文件夹
 	remotePath      string
 	overwrite       bool
 	binding         shell.TransferBinding
 	initialIdentity hostidentity.Identity
 	errMessage      string
 	closed          bool
+}
+
+// paneOverwriteConfirm 表示免接入下载校验完成后遇到同名目标文件时的明确覆盖确认。
+type paneOverwriteConfirm struct {
+	targetPath string
+	done       chan bool
+	once       sync.Once
+}
+
+func (c *paneOverwriteConfirm) resolve(allow bool) {
+	if c == nil {
+		return
+	}
+	c.once.Do(func() {
+		c.done <- allow
+		close(c.done)
+	})
 }
 
 // paneTransferProgress 追踪窗格正在进行或刚结束的传输进度（由传输协程更新、UI 线程读取）。
@@ -209,6 +229,121 @@ func (v *workspaceView) handlePromptTransfer(paneID string, req shell.PromptTran
 	}
 }
 
+// handleDirectTransfer 响应未接入 Bash 的窗格中由人工 rz / sz 触发的有效 ZMODEM 握手，
+// 经 v.update 在 UI 线程检查窗格互斥后直接打开本地单文件或文件夹选择器。
+func (v *workspaceView) handleDirectTransfer(paneID string, offer shell.DirectTransferOffer) {
+	w := v.workspace
+	if w == nil || paneID == "" || offer.Token == "" {
+		return
+	}
+	run := func() {
+		w.mu.Lock()
+		p, sh, err := w.resolveTransferPaneLocked(paneID)
+		if err != nil {
+			w.mu.Unlock()
+			return
+		}
+		if p.transferConfirm != nil || p.overwriteConfirm != nil || (p.transferProgress != nil && !p.transferProgress.isDoneOrDismissed()) {
+			v.message = fmt.Sprintf("会话 %s 已有进行中的文件传输或确认框", paneID)
+			w.mu.Unlock()
+			go sh.CancelDirectOffer(offer.Token)
+			return
+		}
+		offerGen := p.transferGen
+		pickUpload := v.dialogs.pickUploadFile
+		pickDir := v.dialogs.pickDownloadDir
+		w.mu.Unlock()
+
+		go func() {
+			if offer.Direction == control.TransferUpload {
+				if pickUpload == nil {
+					v.report(errors.New("当前环境未配置文件选择对话框"))
+					sh.CancelDirectOffer(offer.Token)
+					return
+				}
+				localPath, ok, pickErr := pickUpload("选择要上传的单个本地文件")
+				if pickErr != nil {
+					v.report(pickErr)
+					sh.CancelDirectOffer(offer.Token)
+					return
+				}
+				if !ok || localPath == "" {
+					sh.CancelDirectOffer(offer.Token)
+					return
+				}
+				w.runDirectUpload(p, sh, offer.Token, localPath, offerGen)
+				return
+			}
+			if pickDir == nil {
+				v.report(errors.New("当前环境未配置文件夹选择对话框"))
+				sh.CancelDirectOffer(offer.Token)
+				return
+			}
+			destDir, ok, pickErr := pickDir("选择下载文件的接收文件夹")
+			if pickErr != nil {
+				v.report(pickErr)
+				sh.CancelDirectOffer(offer.Token)
+				return
+			}
+			if !ok || destDir == "" {
+				sh.CancelDirectOffer(offer.Token)
+				return
+			}
+			confirmOverwrite := func(cCtx context.Context, fullPath string) (bool, error) {
+				ov := &paneOverwriteConfirm{targetPath: fullPath, done: make(chan bool, 1)}
+				attach := func() {
+					w.mu.Lock()
+					if w.panes[paneID] == p && !w.stopping {
+						p.overwriteConfirm = ov
+					} else {
+						ov.resolve(false)
+					}
+					w.mu.Unlock()
+				}
+				if v.update != nil {
+					v.update(attach)
+				} else {
+					attach()
+				}
+				cleanup := func() {
+					w.mu.Lock()
+					if p.overwriteConfirm == ov {
+						p.overwriteConfirm = nil
+					}
+					w.mu.Unlock()
+				}
+				defer func() {
+					if v.update != nil {
+						v.update(cleanup)
+					} else {
+						cleanup()
+					}
+				}()
+				var paneDone <-chan struct{}
+				if p.ctx != nil {
+					paneDone = p.ctx.Done()
+				}
+				select {
+				case allow := <-ov.done:
+					return allow, nil
+				case <-cCtx.Done():
+					ov.resolve(false)
+					return false, cCtx.Err()
+				case <-paneDone:
+					ov.resolve(false)
+					return false, errors.New("目标窗格已关闭")
+				}
+			}
+			w.runDirectDownload(p, sh, offer.Token, destDir, confirmOverwrite, offerGen)
+		}()
+	}
+	if v.update != nil {
+		v.update(run)
+	} else {
+		run()
+	}
+}
+
 func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, expectToken, promptCWD, promptArg string) {
 	w := v.workspace
 	if w == nil || paneID == "" {
@@ -218,7 +353,7 @@ func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, exp
 	var binding shell.TransferBinding
 	var idSnap hostidentity.Identity
 	if err == nil {
-		if p.transferConfirm != nil || (p.transferProgress != nil && !p.transferProgress.isDoneOrDismissed()) {
+		if p.transferConfirm != nil || p.overwriteConfirm != nil || (p.transferProgress != nil && !p.transferProgress.isDoneOrDismissed()) {
 			err = fmt.Errorf("会话 %s 已有进行中的文件传输或确认框", paneID)
 		} else {
 			binding, idSnap, err = sh.CaptureTransferBinding()
@@ -239,12 +374,10 @@ func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, exp
 		remoteCWD = idSnap.CWD
 	}
 
-	defaultSaveName := ""
 	presetDownloadRemote := ""
 	presetErr := ""
 	if direction == control.TransferDownload && promptArg != "" {
 		presetDownloadRemote = resolvePromptDownloadRemotePath(remoteCWD, promptArg)
-		defaultSaveName = promptDownloadDefaultName(promptArg)
 		if presetDownloadRemote != "" {
 			if vErr := control.ValidateRemotePath(presetDownloadRemote); vErr != nil {
 				presetErr = vErr.Error()
@@ -252,11 +385,10 @@ func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, exp
 		}
 	}
 
-	fromPrompt := expectToken != ""
 	pickUpload := v.dialogs.pickUploadFile
-	pickDownload := v.dialogs.pickDownloadFile
+	pickDir := v.dialogs.pickDownloadDir
 	go func() {
-		var localPath string
+		var pickedPath string
 		var ok bool
 		var pickErr error
 		if direction == control.TransferUpload {
@@ -264,19 +396,19 @@ func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, exp
 				v.report(fmt.Errorf("当前环境未配置文件选择对话框"))
 				return
 			}
-			localPath, ok, pickErr = pickUpload("选择要上传的单个本地文件")
+			pickedPath, ok, pickErr = pickUpload("选择要上传的单个本地文件")
 		} else {
-			if pickDownload == nil {
-				v.report(fmt.Errorf("当前环境未配置文件保存对话框"))
+			if pickDir == nil {
+				v.report(fmt.Errorf("当前环境未配置文件夹选择对话框"))
 				return
 			}
-			localPath, ok, pickErr = pickDownload("选择下载文件的本地保存位置", defaultSaveName)
+			pickedPath, ok, pickErr = pickDir("选择下载文件的接收文件夹")
 		}
 		if pickErr != nil {
 			v.report(pickErr)
 			return
 		}
-		if !ok || localPath == "" {
+		if !ok || pickedPath == "" {
 			return
 		}
 		// 选择框返回后先核对原绑定代次与身份，若选择期间已重连或失活则直接中止且不挂载到新会话。
@@ -288,22 +420,21 @@ func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, exp
 			return
 		}
 
-		var defaultRemote string
-		if direction == control.TransferDownload && fromPrompt {
-			defaultRemote = presetDownloadRemote
-		} else {
-			defaultRemote = suggestRemotePath(remoteCWD, localPath)
-		}
 		confirm := &paneTransferConfirm{
 			pane:            p,
 			sessionID:       paneID,
 			direction:       direction,
-			localPath:       localPath,
-			remotePath:      defaultRemote,
 			overwrite:       false,
 			binding:         binding,
 			initialIdentity: idSnap,
 			errMessage:      presetErr,
+		}
+		if direction == control.TransferUpload {
+			confirm.localPath = pickedPath
+			confirm.remotePath = suggestRemotePath(remoteCWD, pickedPath)
+		} else {
+			confirm.localDir = pickedPath
+			confirm.remotePath = presetDownloadRemote
 		}
 		apply := func() {
 			w.mu.Lock()
@@ -342,32 +473,47 @@ func resolvePromptDownloadRemotePath(remoteCWD, arg string) string {
 	return strings.TrimRight(remoteCWD, "/") + "/" + rel
 }
 
-func promptDownloadDefaultName(arg string) string {
-	if arg == "" || strings.HasSuffix(arg, "/") {
-		return ""
-	}
-	rel := arg
-	for strings.HasPrefix(rel, "./") {
-		rel = rel[2:]
-	}
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == "." || seg == ".." {
-			return ""
-		}
-	}
-	base := path.Base(rel)
-	if base == "" || base == "." || base == ".." || base == "/" {
-		return ""
-	}
-	return base
-}
-
 func suggestRemotePath(remoteCWD, localPath string) string {
 	base := filepath.Base(localPath)
 	if !strings.HasPrefix(remoteCWD, "/") || base == "" || base == "." || base == "/" {
 		return ""
 	}
 	return strings.TrimRight(remoteCWD, "/") + "/" + base
+}
+
+// resolveAttachedDownloadLocalPath 按所选接收文件夹和已校验的远端源路径动态计算本地保存路径，
+// 自动保留原文件名（含中文与结尾空格），拒绝符号链接、非目录及越界路径。
+func resolveAttachedDownloadLocalPath(localDir, remotePath string) (string, error) {
+	if err := control.ValidateRemotePath(remotePath); err != nil {
+		return "", err
+	}
+	if localDir == "" {
+		return "", errors.New("本地接收文件夹不能为空")
+	}
+	for i := 0; i < len(localDir); i++ {
+		if localDir[i] == 0 || localDir[i] < 0x20 || localDir[i] == 0x7f {
+			return "", errors.New("本地接收文件夹路径包含非法控制字符")
+		}
+	}
+	dinfo, err := os.Lstat(localDir)
+	if err != nil {
+		return "", fmt.Errorf("本地接收文件夹不可访问: %w", err)
+	}
+	if dinfo.Mode()&os.ModeSymlink != 0 || !dinfo.IsDir() {
+		return "", fmt.Errorf("本地接收路径不是有效文件夹或为符号链接: %s", localDir)
+	}
+	base := path.Base(remotePath)
+	if base == "" || base == "." || base == ".." || base == "/" || strings.ContainsAny(base, `/\`) {
+		return "", fmt.Errorf("远端源文件名非法: %q", base)
+	}
+	finalPath := filepath.Join(localDir, base)
+	if filepath.Dir(finalPath) != filepath.Clean(localDir) {
+		return "", fmt.Errorf("目标保存路径越出所选文件夹: %s", finalPath)
+	}
+	if err := control.ValidateLocalPath(finalPath); err != nil {
+		return "", err
+	}
+	return finalPath, nil
 }
 
 func (p *paneTransferProgress) isDoneOrDismissed() bool {
@@ -385,7 +531,28 @@ func (v *workspaceView) submitPaneTransfer(confirm *paneTransferConfirm) {
 		confirm.errMessage = err.Error()
 		return
 	}
-	if err := control.ValidateLocalPath(confirm.localPath); err != nil {
+	localPath := confirm.localPath
+	if confirm.direction == control.TransferDownload {
+		resolved, err := resolveAttachedDownloadLocalPath(confirm.localDir, remotePath)
+		if err != nil {
+			confirm.errMessage = err.Error()
+			return
+		}
+		if info, statErr := os.Lstat(resolved); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				confirm.errMessage = fmt.Sprintf("目标位置已存在符号链接或非普通文件，拒绝覆盖: %s", resolved)
+				return
+			}
+			if !confirm.overwrite {
+				confirm.errMessage = fmt.Sprintf("目标文件已存在（未勾选允许覆盖）: %s", resolved)
+				return
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			confirm.errMessage = fmt.Sprintf("检查目标文件失败: %v", statErr)
+			return
+		}
+		localPath = resolved
+	} else if err := control.ValidateLocalPath(localPath); err != nil {
 		confirm.errMessage = err.Error()
 		return
 	}
@@ -419,7 +586,7 @@ func (v *workspaceView) submitPaneTransfer(confirm *paneTransferConfirm) {
 	req := control.TransferRequest{
 		Direction:  confirm.direction,
 		SessionID:  confirm.sessionID,
-		LocalPath:  confirm.localPath,
+		LocalPath:  localPath,
 		RemotePath: remotePath,
 		ExpectHost: expectHost,
 		Overwrite:  confirm.overwrite,
@@ -436,6 +603,10 @@ func (v *workspaceView) submitPaneTransfer(confirm *paneTransferConfirm) {
 }
 
 func (v *workspaceView) viewPaneTransfer(c *ui.Context, p *pane) {
+	if p.overwriteConfirm != nil {
+		v.viewOverwriteConfirm(c, p, p.overwriteConfirm)
+		return
+	}
 	if p.transferConfirm != nil && !p.transferConfirm.closed {
 		v.viewTransferConfirm(c, p, p.transferConfirm)
 		return
@@ -445,18 +616,50 @@ func (v *workspaceView) viewPaneTransfer(c *ui.Context, p *pane) {
 	}
 }
 
+func (v *workspaceView) viewOverwriteConfirm(c *ui.Context, p *pane, ov *paneOverwriteConfirm) {
+	bg := ui.Hex("#f2f4f7")
+	warnColor := ui.Hex("#b85c00")
+	if c.Theme().Dark {
+		bg = ui.Hex("#242931")
+		warnColor = ui.Hex("#ffb366")
+	}
+	ui.Column(c.Key("transfer-overwrite-confirm-"+p.id)).Attach(ui.AnchorTop, ui.AnchorTop).Top(8).
+		WidthPercent(95).MaxWidth(540).Padding(10).Gap(6).Radius(10).Background(bg).
+		Children(func() {
+			ui.Text(c, "目标文件已存在，是否覆盖？").Bold().TextColor(warnColor)
+			ui.Text(c, fmt.Sprintf("目标保存路径: %s", ov.targetPath)).FontSize(12)
+			ui.Text(c, "默认不覆盖；取消将保留原文件并删除本次临时文件。").FontSize(11)
+			ui.Row(c).Gap(8).Children(func() {
+				if ui.Button(c.Key("transfer-overwrite-yes-"+p.id), "覆盖保存").KeepFocus().Clicked() {
+					ov.resolve(true)
+					if p.overwriteConfirm == ov {
+						p.overwriteConfirm = nil
+					}
+				}
+				if ui.Button(c.Key("transfer-overwrite-no-"+p.id), "取消").KeepFocus().Clicked() {
+					ov.resolve(false)
+					if p.overwriteConfirm == ov {
+						p.overwriteConfirm = nil
+					}
+				}
+			})
+		})
+}
+
 func (v *workspaceView) viewTransferConfirm(c *ui.Context, p *pane, confirm *paneTransferConfirm) {
 	bg := ui.Hex("#f2f4f7")
 	errColor := ui.Hex("#cc3333")
+	warnColor := ui.Hex("#b85c00")
 	if c.Theme().Dark {
 		bg = ui.Hex("#242931")
 		errColor = ui.Hex("#ff8080")
+		warnColor = ui.Hex("#ffb366")
 	}
 	title := "确认上传文件到远端"
 	permDesc := "权限: 读取本地源文件 -> 远端目标目录可进入可写、创建 0700 临时目录并原子发布"
 	if confirm.direction == control.TransferDownload {
 		title = "确认从远端下载文件"
-		permDesc = "权限: 读取远端源文件并执行 sz/校验工具 -> 本地目标父目录可写、创建 0700 临时目录并原子发布"
+		permDesc = "权限: 读取远端源文件并执行 sz/校验工具 -> 本地接收文件夹可写、创建 0700 临时目录并原子发布"
 	}
 	hostDesc := "待实时核验"
 	if confirm.initialIdentity.Hostname != "" {
@@ -465,16 +668,41 @@ func (v *workspaceView) viewTransferConfirm(c *ui.Context, p *pane, confirm *pan
 			hostDesc = confirm.initialIdentity.User + "@" + hostDesc
 		}
 	}
+	var targetPreview, collisionWarn string
+	if confirm.direction == control.TransferDownload {
+		if resolved, err := resolveAttachedDownloadLocalPath(confirm.localDir, confirm.remotePath); err == nil {
+			targetPreview = resolved
+			if info, statErr := os.Lstat(resolved); statErr == nil {
+				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+					collisionWarn = fmt.Sprintf("目标位置不是普通文件或为符号链接，拒绝覆盖: %s", resolved)
+				} else {
+					collisionWarn = fmt.Sprintf("目标文件已存在：%s（默认不覆盖，须勾选下方允许覆盖）", resolved)
+				}
+			}
+		}
+	}
 	ui.Column(c.Key("transfer-confirm-"+p.id)).Attach(ui.AnchorTop, ui.AnchorTop).Top(8).
 		WidthPercent(95).MaxWidth(540).Padding(10).Gap(6).Radius(10).Background(bg).
 		Children(func() {
 			ui.Text(c, fmt.Sprintf("%s（会话 %s）", title, confirm.sessionID)).Bold()
 			ui.Text(c, fmt.Sprintf("远端身份: %s（通道: ZMODEM）", hostDesc)).FontSize(12)
 			ui.Text(c, permDesc).FontSize(11)
-			ui.Text(c, fmt.Sprintf("本地路径: %s", confirm.localPath)).FontSize(12)
+			if confirm.direction == control.TransferDownload {
+				ui.Text(c, fmt.Sprintf("接收文件夹: %s", confirm.localDir)).FontSize(12)
+				if targetPreview != "" {
+					ui.Text(c, fmt.Sprintf("目标保存路径: %s", targetPreview)).FontSize(12)
+				} else {
+					ui.Text(c, "目标保存路径: 请补全有效的远端绝对文件路径").FontSize(12)
+				}
+			} else {
+				ui.Text(c, fmt.Sprintf("本地路径: %s", confirm.localPath)).FontSize(12)
+			}
 			ui.Text(c, "远端绝对文件路径:").FontSize(12)
 			ui.TextInput(c.Key("transfer-remote-path-"+p.id), &confirm.remotePath).Label("远端文件路径").FillWidth()
 			ui.Checkbox(c.Key("transfer-overwrite-"+p.id), &confirm.overwrite, "允许覆盖已存在的目标文件")
+			if collisionWarn != "" {
+				ui.Text(c, collisionWarn).FontSize(12).TextColor(warnColor)
+			}
 			if confirm.errMessage != "" {
 				ui.Text(c, confirm.errMessage).FontSize(12).TextColor(errColor)
 			}
@@ -562,7 +790,11 @@ func (v *workspaceView) viewTransferProgress(c *ui.Context, p *pane, st *paneTra
 					st.requestCancel()
 				}
 			} else {
-				ui.Text(c, fmt.Sprintf("发布状态: %s · 清理状态: %s · 字节数: %d", res.PublishStatus, res.CleanupStatus, res.FileBytes)).FontSize(12)
+				if res.Channel == "zmodem_direct" && res.Direction == control.TransferUpload && res.PublishStatus == control.PublishSent {
+					ui.Text(c, fmt.Sprintf("状态: 协议发送完成（未核验远端落盘） · 清理状态: %s · 字节数: %d", res.CleanupStatus, res.FileBytes)).FontSize(12)
+				} else {
+					ui.Text(c, fmt.Sprintf("发布状态: %s · 清理状态: %s · 字节数: %d", res.PublishStatus, res.CleanupStatus, res.FileBytes)).FontSize(12)
+				}
 				if res.SourceSHA256 != "" {
 					ui.Text(c, fmt.Sprintf("源端 SHA-256: %s", res.SourceSHA256)).FontSize(11)
 				}

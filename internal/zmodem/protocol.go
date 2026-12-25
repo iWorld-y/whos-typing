@@ -213,9 +213,10 @@ func appendZDLE(out *bytes.Buffer, b byte) {
 
 // FilterConfig 配置单次单文件 ZMODEM 传输的安全边界。
 type FilterConfig struct {
-	ExpectedFilename string
-	ExpectedSize     int64
-	MaxFileSize      int64
+	ExpectedFilename      string
+	AllowProtocolFilename bool // 免接入下载允许在首帧 ZFILE 到达时采纳经安全校验的单一协议文件名
+	ExpectedSize          int64
+	MaxFileSize           int64
 }
 
 // FilterState 在双向过滤器之间共享的进度与结束态。
@@ -245,22 +246,36 @@ const (
 
 // StreamFilter 按帧校验一个方向的 ZMODEM 字节流，并在放行前拦截越权帧、多文件、路径穿越和命令帧。
 type StreamFilter struct {
-	dir          StreamDirection
-	cfg          FilterConfig
-	buf          []byte
-	mode         parseMode
-	curHeader    Header
-	dataOffset   int64  // 当前 ZDATA 帧的 64 位偏移，避免 uint32 回绕
-	pendingRaw   []byte // 用于 ZFILE / ZSINIT 在完整子包校验通过前暂存帧头与子包
-	useCRC32     bool
-	verifiedFile bool // 发送方向必须先完成唯一合法 ZFILE 校验才允许 ZDATA/ZEOF
-	zfileCount   int
+	dir              StreamDirection
+	cfg              FilterConfig
+	buf              []byte
+	mode             parseMode
+	curHeader        Header
+	dataOffset       int64  // 当前 ZDATA 帧的 64 位偏移，避免 uint32 回绕
+	pendingRaw       []byte // 用于 ZFILE / ZSINIT 在完整子包校验通过前暂存帧头与子包
+	useCRC32         bool
+	verifiedFile     bool // 发送方向必须先完成唯一合法 ZFILE 校验才允许 ZDATA/ZEOF
+	zfileCount       int
+	observedFile     ZFileInfo
+	StopAfterZFIN    bool // 免接入接收端：解析完 ZFIN 后保留剩余普通输出供归还终端
+	StopAfterOO      bool // 免接入发送端：解析完 OO 或 ZFIN 后非 OO 普通输出时保留剩余字节
+	OnFrame          func(dir StreamDirection, h Header) error
+	OnZFile          func(info ZFileInfo) error
+	OnData           func(offset int64, decodedLen int) error
+	OnOO             func()
+	OnNonOOAfterZFIN func()
+	CanExpectOO      func() bool
+}
 
-	OnFrame     func(dir StreamDirection, h Header) error
-	OnZFile     func(info ZFileInfo) error
-	OnData      func(offset int64, decodedLen int) error
-	OnOO        func()
-	CanExpectOO func() bool
+// ObservedFile 返回已通过安全校验的唯一 ZFILE 元数据。
+func (f *StreamFilter) ObservedFile() ZFileInfo { return f.observedFile }
+
+// Remaining 返回终帧之后保留在缓冲中的未消费普通字节（如紧邻的终端提示符）。
+func (f *StreamFilter) Remaining() []byte {
+	if len(f.buf) == 0 {
+		return nil
+	}
+	return append([]byte(nil), f.buf...)
 }
 
 // NewStreamFilter 创建指定方向的 ZMODEM 协议安全过滤器。
@@ -297,9 +312,19 @@ func (f *StreamFilter) Feed(chunk []byte) ([]byte, error) {
 					if f.OnOO != nil {
 						f.OnOO()
 					}
+					if f.StopAfterOO {
+						return out, nil
+					}
 					continue
 				}
 				if len(f.buf) == 1 && f.buf[0] == 'O' {
+					return out, nil
+				}
+				if len(f.buf) > 0 && f.StopAfterOO && f.buf[0] != 'O' && f.buf[0] != ZPAD && f.buf[0] != ZDLE {
+					// 免接入发送端在部分平台 PTY 退出时可能丢失 "OO" 并紧随打印提示符；保留原样提示符不吞掉。
+					if f.OnNonOOAfterZFIN != nil {
+						f.OnNonOOAfterZFIN()
+					}
 					return out, nil
 				}
 			}
@@ -376,10 +401,15 @@ func (f *StreamFilter) Feed(chunk []byte) ([]byte, error) {
 					return out, errors.New("未收到已核验的唯一 ZFILE 文件头，拒绝 ZEOF 帧")
 				}
 				eofPos := int64(hdr.Position())
-				if f.cfg.ExpectedSize >= 0 && eofPos != f.cfg.ExpectedSize {
-					return out, fmt.Errorf("ZEOF 长度 %d 与源文件长度 %d 不符", eofPos, f.cfg.ExpectedSize)
+				if exp := f.effectiveExpectedSize(); exp >= 0 && eofPos != exp {
+					return out, fmt.Errorf("ZEOF 长度 %d 与源文件长度 %d 不符", eofPos, exp)
 				}
 				out = append(out, hdr.Raw...)
+			case ZFIN:
+				out = append(out, hdr.Raw...)
+				if f.StopAfterZFIN {
+					return out, nil
+				}
 			default:
 				out = append(out, hdr.Raw...)
 			}
@@ -414,6 +444,7 @@ func (f *StreamFilter) Feed(chunk []byte) ([]byte, error) {
 				}
 			}
 			f.verifiedFile = true
+			f.observedFile = info
 			out = append(out, f.pendingRaw...)
 			out = append(out, rawSub...)
 			f.pendingRaw = nil
@@ -448,12 +479,22 @@ func (f *StreamFilter) Feed(chunk []byte) ([]byte, error) {
 	return out, nil
 }
 
+func (f *StreamFilter) effectiveExpectedSize() int64 {
+	if f.cfg.ExpectedSize >= 0 {
+		return f.cfg.ExpectedSize
+	}
+	if f.verifiedFile && f.observedFile.HasSize {
+		return f.observedFile.Size
+	}
+	return -1
+}
+
 func (f *StreamFilter) checkOffset(offset int64, label string) error {
 	if offset < 0 {
 		return fmt.Errorf("%s 偏移非法: %d", label, offset)
 	}
-	if f.cfg.ExpectedSize >= 0 && offset > f.cfg.ExpectedSize {
-		return fmt.Errorf("%s 偏移 %d 超过源文件长度 %d", label, offset, f.cfg.ExpectedSize)
+	if exp := f.effectiveExpectedSize(); exp >= 0 && offset > exp {
+		return fmt.Errorf("%s 偏移 %d 超过源文件长度 %d", label, offset, exp)
 	}
 	if f.cfg.MaxFileSize > 0 && offset > f.cfg.MaxFileSize {
 		return fmt.Errorf("%s 偏移 %d 超过工具支持上限 %d", label, offset, f.cfg.MaxFileSize)
@@ -492,8 +533,12 @@ func (f *StreamFilter) validateHeaderAllowed(h Header) error {
 }
 
 func (f *StreamFilter) validateZFile(info ZFileInfo) error {
-	if f.cfg.ExpectedFilename != "" && info.Name != f.cfg.ExpectedFilename {
-		return fmt.Errorf("拒绝与约定不符的传输文件名: 收到 %q，期望 %q", info.Name, f.cfg.ExpectedFilename)
+	if f.cfg.ExpectedFilename != "" {
+		if info.Name != f.cfg.ExpectedFilename {
+			return fmt.Errorf("拒绝与约定不符的传输文件名: 收到 %q，期望 %q", info.Name, f.cfg.ExpectedFilename)
+		}
+	} else if !f.cfg.AllowProtocolFilename {
+		return errors.New("未配置预期文件名且未启用协议文件名模式")
 	}
 	if info.HasSize {
 		if f.cfg.MaxFileSize > 0 && info.Size > f.cfg.MaxFileSize {

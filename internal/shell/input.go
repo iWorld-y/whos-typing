@@ -48,7 +48,7 @@ func (s *Session) OnKey(mods ui.Modifiers, key ui.Key) bool {
 	if mods&ui.Super == 0 {
 		s.invalidatePaste(errPasteChanged)
 	}
-	if s.transfer != nil && s.owner != ControlHumanTakeover {
+	if s.direct != nil || (s.transfer != nil && s.owner != ControlHumanTakeover) {
 		if mods&ui.Super != 0 {
 			return false
 		}
@@ -87,7 +87,7 @@ func (s *Session) OnPaste() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.invalidatePaste(errPasteChanged)
-	if s.transfer != nil && s.owner != ControlHumanTakeover {
+	if s.direct != nil || (s.transfer != nil && s.owner != ControlHumanTakeover) {
 		s.transferInputBlocked = true
 		return true
 	}
@@ -144,7 +144,7 @@ func (s *Session) startCommandLocked(command string, tracking *control.Command, 
 			return nil, errors.New("远端命令不能包含 NUL 字节")
 		}
 	}
-	if s.transfer != nil {
+	if s.transfer != nil || s.direct != nil {
 		return nil, errors.New("终端正在进行文件传输，请等待传输完成或取消")
 	}
 	if s.send == nil || !ready || s.queued != nil || s.active != nil || s.paste != nil {
@@ -188,6 +188,7 @@ func (s *Session) startCommandLocked(command string, tracking *control.Command, 
 		_ = output.Close()
 		_ = os.Remove(output.Name())
 	}
+	s.clearDirectArmedLocked()
 	s.queued = r
 	s.attachActivity.busy++
 	s.stopIdle()
@@ -391,7 +392,7 @@ func (s *Session) Write(p []byte) (int, error) {
 	if s.closed {
 		return 0, os.ErrClosed
 	}
-	if s.transfer != nil && s.owner != ControlHumanTakeover {
+	if s.direct != nil || (s.transfer != nil && s.owner != ControlHumanTakeover) {
 		s.transferInputBlocked = true
 		return len(p), nil
 	}
@@ -416,6 +417,7 @@ func (s *Session) Write(p []byte) (int, error) {
 	s.noteAttachInput()
 	s.attachHumanWrites++
 	defer func() { s.attachHumanWrites-- }()
+	s.trackDirectIntentLocked(p)
 	if s.humanForegroundInput() {
 		s.trackForegroundEdit(p)
 		if r := s.remote; r != nil && r.attaching && len(r.input) <= len(r.bootstrap)+1024 {

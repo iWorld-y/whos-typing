@@ -71,6 +71,7 @@ func (s *Session) PasteText(ctx context.Context, text string, inspect func() Pas
 		s.mu.Unlock()
 		return errors.New("目标窗格已有粘贴请求")
 	}
+	s.clearDirectArmedLocked()
 	s.paste = r
 	s.attachActivity.busy++
 	s.cancelAttachConfirmation(func() error { return attachBusy("目标窗格正在处理粘贴请求") })
@@ -174,7 +175,7 @@ func (s *Session) pasteState(inspect func() PasteTarget) (pasteState, error) {
 	if s.owner == ControlHumanTakeover {
 		return pasteState{}, errors.New("终端已由人类接管，请先交还 Agent")
 	}
-	if s.queued != nil || s.transfer != nil || len(s.unconfirmed) != 0 || (s.remote != nil && (s.remote.attaching || s.remote.orphan != nil)) {
+	if s.queued != nil || s.transfer != nil || s.direct != nil || len(s.unconfirmed) != 0 || (s.remote != nil && (s.remote.attaching || s.remote.orphan != nil)) {
 		return pasteState{}, errors.New("目标窗格有其他 Agent 输入、文件传输或结果未知，请先处理")
 	}
 	if r := s.active; r != nil && (!r.started || r.injecting || len(r.inject) != 0 || r.finished) {

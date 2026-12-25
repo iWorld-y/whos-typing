@@ -29,7 +29,9 @@ type pane struct {
 	search           paneSearch
 	paste            *panePaste
 	transferConfirm  *paneTransferConfirm
+	overwriteConfirm *paneOverwriteConfirm
 	transferProgress *paneTransferProgress
+	transferGen      uint64
 	focus            ui.Handle
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -39,6 +41,9 @@ type pane struct {
 
 func (p *pane) close() {
 	p.closeOnce.Do(func() {
+		if p.overwriteConfirm != nil {
+			p.overwriteConfirm.resolve(false)
+		}
 		if p.transferProgress != nil {
 			p.transferProgress.cancelAutoDismiss()
 		}
@@ -87,6 +92,7 @@ type workspace struct {
 	onEmpty          func()
 	onError          func(*pane, error)
 	onPromptTransfer func(paneID string, req shell.PromptTransferRequest)
+	onDirectTransfer func(paneID string, offer shell.DirectTransferOffer)
 	transferAfter    func(time.Duration, func()) func()
 }
 

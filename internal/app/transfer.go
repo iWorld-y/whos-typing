@@ -231,6 +231,7 @@ func (w *workspace) showPaneTransferResult(p *pane, res control.TransferResult) 
 		if p.transferProgress != nil && p.transferProgress != st {
 			p.transferProgress.cancelAutoDismiss()
 		}
+		p.transferGen++
 		p.transferProgress = st
 	}
 	w.mu.Unlock()
@@ -238,12 +239,30 @@ func (w *workspace) showPaneTransferResult(p *pane, res control.TransferResult) 
 	w.notifyUI()
 }
 
-func (w *workspace) scheduleAutoDismiss(st *paneTransferProgress, res control.TransferResult) {
-	if st == nil {
-		return
+// showPaneTransferResultIfGen 仅当窗格自 expectedGen 以来未启动更新的传输或确认框时展示终态，
+// 防止已过期旧选择框的迟到回调覆盖较新的传输进度或结果。
+func (w *workspace) showPaneTransferResultIfGen(p *pane, expectedGen uint64, res control.TransferResult) {
+	st := newPaneTransferProgress(res.Direction, nil)
+	st.finish(res)
+	shown := false
+	w.mu.Lock()
+	if p != nil && w.panes[p.id] == p && p.transferGen == expectedGen && p.transferConfirm == nil && p.overwriteConfirm == nil {
+		if p.transferProgress != nil && p.transferProgress != st {
+			p.transferProgress.cancelAutoDismiss()
+		}
+		p.transferGen++
+		p.transferProgress = st
+		shown = true
 	}
-	// 仅上传/下载且确认发布且清理完成或无需清理的结果才启用 10 秒自动关闭。
-	if (res.Direction != control.TransferUpload && res.Direction != control.TransferDownload) || !res.OK() {
+	w.mu.Unlock()
+	if shown {
+		w.scheduleAutoDismiss(st, res)
+		w.notifyUI()
+	}
+}
+
+func (w *workspace) scheduleAutoDismiss(st *paneTransferProgress, res control.TransferResult) {
+	if st == nil || !res.AutoDismissEligible() {
 		return
 	}
 	after := w.transferAfter
@@ -291,9 +310,90 @@ func (w *workspace) attachPaneProgress(endpoints []*boundEndpoint, st *paneTrans
 			if ep.pane.transferProgress != nil && ep.pane.transferProgress != st {
 				ep.pane.transferProgress.cancelAutoDismiss()
 			}
+			ep.pane.transferGen++
 			ep.pane.transferProgress = st
 		}
 	}
 	w.mu.Unlock()
 	w.notifyUI()
+}
+
+// runDirectUpload 在未接入远端 Bash 的窗格中执行免接入上传（对接已在等待 ZRINIT 的远端 rz）。
+func (w *workspace) runDirectUpload(p *pane, sh *shell.Session, token, localPath string, offerGen uint64) control.TransferResult {
+	resv, err := sh.BeginDirectTransfer(token)
+	if err != nil {
+		// 迟到、已过期或对端已退出：绝不向终端写字节；仅在窗格尚未启动更新传输时展示可见错误原因。
+		res := control.TransferResult{
+			Direction:       control.TransferUpload,
+			Channel:         "zmodem_direct",
+			Phase:           "preflight",
+			Success:         false,
+			PublishStatus:   control.PublishNotPublished,
+			CleanupStatus:   control.CleanupNotNeeded,
+			Reason:          "offer_expired",
+			Message:         err.Error(),
+			SuggestedAction: "如仍需上传，请在终端重新执行 rz",
+		}
+		w.showPaneTransferResultIfGen(p, offerGen, res)
+		return res
+	}
+	tCtx, tCancel := context.WithCancel(context.Background())
+	defer tCancel()
+	if p != nil && p.ctx != nil {
+		stop := context.AfterFunc(p.ctx, tCancel)
+		defer stop()
+	}
+	progressState := newPaneTransferProgress(control.TransferUpload, tCancel)
+	w.attachPaneProgress([]*boundEndpoint{{id: p.id, pane: p}}, progressState)
+
+	forwardEmit := func(ev control.TransferEvent) error {
+		progressState.applyEvent(ev)
+		w.notifyUI()
+		return nil
+	}
+	result := (zmodem.Coordinator{}).UploadDirect(tCtx, p.id, localPath, resv, forwardEmit)
+	progressState.finish(result)
+	w.scheduleAutoDismiss(progressState, result)
+	w.notifyUI()
+	return result
+}
+
+// runDirectDownload 在未接入远端 Bash 的窗格中执行免接入下载（对接已发出 ZRQINIT 的远端 sz），
+// 将文件写入所选目录的私有临时目录并独立校验，遇同名文件时通过回调明确确认覆盖。
+func (w *workspace) runDirectDownload(p *pane, sh *shell.Session, token, destDir string, confirmOverwrite zmodem.OverwriteConfirmFunc, offerGen uint64) control.TransferResult {
+	resv, err := sh.BeginDirectTransfer(token)
+	if err != nil {
+		res := control.TransferResult{
+			Direction:       control.TransferDownload,
+			Channel:         "zmodem_direct",
+			Phase:           "preflight",
+			Success:         false,
+			PublishStatus:   control.PublishNotPublished,
+			CleanupStatus:   control.CleanupNotNeeded,
+			Reason:          "offer_expired",
+			Message:         err.Error(),
+			SuggestedAction: "如仍需下载，请在终端重新执行 sz 文件",
+		}
+		w.showPaneTransferResultIfGen(p, offerGen, res)
+		return res
+	}
+	tCtx, tCancel := context.WithCancel(context.Background())
+	defer tCancel()
+	if p != nil && p.ctx != nil {
+		stop := context.AfterFunc(p.ctx, tCancel)
+		defer stop()
+	}
+	progressState := newPaneTransferProgress(control.TransferDownload, tCancel)
+	w.attachPaneProgress([]*boundEndpoint{{id: p.id, pane: p}}, progressState)
+
+	forwardEmit := func(ev control.TransferEvent) error {
+		progressState.applyEvent(ev)
+		w.notifyUI()
+		return nil
+	}
+	result := (zmodem.Coordinator{}).DownloadDirect(tCtx, p.id, destDir, resv, confirmOverwrite, forwardEmit)
+	progressState.finish(result)
+	w.scheduleAutoDismiss(progressState, result)
+	w.notifyUI()
+	return result
 }

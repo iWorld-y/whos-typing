@@ -108,7 +108,7 @@ func (s *Session) CaptureTransferBinding() (TransferBinding, hostidentity.Identi
 	if !s.remote.ready || len(s.remote.idleOutput) != 0 || s.remote.dirty || s.remote.pending != 0 || s.remote.orphan != nil {
 		return TransferBinding{}, hostidentity.Unknown(remoteIdentityChannel), errors.New("目标远端 Bash 尚未就绪")
 	}
-	if s.transfer != nil || s.queued != nil || s.active != nil || s.paste != nil {
+	if s.transfer != nil || s.direct != nil || s.queued != nil || s.active != nil || s.paste != nil {
 		return TransferBinding{}, hostidentity.Unknown(remoteIdentityChannel), errors.New("目标会话正忙")
 	}
 	if s.drainingDemux != nil && s.drainingDemux.isActivelyDraining() {
@@ -159,7 +159,7 @@ func (s *Session) ReserveTransferBound(requestID string, fromCLI bool, expected 
 			return nil, fmt.Errorf("远端用户已变化（%s -> %s），拒绝启动传输", expected.User, curID.User)
 		}
 	}
-	if s.transfer != nil {
+	if s.transfer != nil || s.direct != nil {
 		return nil, errors.New("目标会话已有正在进行的文件传输")
 	}
 	if s.drainingDemux != nil && s.drainingDemux.isActivelyDraining() {
@@ -203,6 +203,7 @@ func (s *Session) ReserveTransferBound(requestID string, fromCLI bool, expected 
 		initialIdentity: initial,
 		cancelCh:        make(chan struct{}),
 	}
+	s.clearDirectArmedLocked()
 	s.transfer = t
 	s.attachActivity.busy++
 	s.stopIdle()

@@ -78,6 +78,7 @@ type Session struct {
 	owner                ControlOwner
 	onControl            func(ControlOwner)
 	onPromptTransfer     func(PromptTransferRequest)
+	onDirectTransfer     func(DirectTransferOffer)
 	titleContext         TitleContext
 	localTitle           *TitleContext
 	onTitle              func()
@@ -101,6 +102,14 @@ type Session struct {
 	transferInputBlocked bool
 	transfer             *transferSession
 	drainingDemux        *transferDemux
+	directIntent         directIntentTracker
+	directArmed          *directArmedWindow
+	directSniffBuf       []byte
+	directSniffTimer     *time.Timer
+	directReinject       []byte
+	readWake             bool
+	direct               *directTransferSession
+	directSelectionLimit time.Duration
 	paste                *pasteRequest
 	pasteSequence        uint64
 	pasteOutputPending   chan struct{}
@@ -342,6 +351,7 @@ func (s *Session) onEnd() {
 	}
 	s.invalidatePaste(errors.New("目标窗格已关闭"))
 	s.abortTransferLocked("终端会话已结束", false)
+	s.abortDirectLocked("终端会话已结束")
 	s.clearDrainingDemuxLocked()
 	if s.remote != nil && s.remote.attaching {
 		s.failAttach(s.remote, errors.New("终端会话已结束，远端接入未完成"))
@@ -368,6 +378,7 @@ func (s *Session) Close() error {
 		s.closeTracking()
 		s.invalidatePaste(errors.New("目标窗格已关闭"))
 		s.abortTransferLocked("目标窗格已关闭", false)
+		s.abortDirectLocked("目标窗格已关闭")
 		s.clearDrainingDemuxLocked()
 		s.stopIdle()
 		s.mu.Unlock()

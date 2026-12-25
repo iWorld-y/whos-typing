@@ -68,6 +68,12 @@ func makePane(dir string, win *mygo.Window, confirmation *attachConfirmation, wo
 			handler(id, req)
 		})
 	}
+	if workspace != nil && workspace.onDirectTransfer != nil {
+		handler := workspace.onDirectTransfer
+		sh.SetDirectTransferHandler(func(offer shell.DirectTransferOffer) {
+			handler(id, offer)
+		})
+	}
 	sh.SetControlHandler(func(owner shell.ControlOwner) {
 		win.Update(func() {
 			workspace.mu.Lock()

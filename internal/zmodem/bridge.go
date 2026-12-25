@@ -24,7 +24,9 @@ type PeerEndpoint struct {
 	Reader     io.Reader
 	Writer     func(ctx context.Context, p []byte) error
 	CloseWrite func()
-	// OnCancel 负责中止读端；仅在需要取消时至多调用一次。
+	// CloseRead 仅停止本地读端阻塞（不向对端发送取消序列），用于双方 ZFIN 正常收尾。
+	CloseRead func()
+	// OnCancel 负责向仍在协议中的对端发送取消并中止读端；仅在异常或取消时至多调用一次。
 	OnCancel func()
 }
 
@@ -34,6 +36,8 @@ type BridgeOptions struct {
 	HandshakeWait  time.Duration
 	IdleStallLimit time.Duration
 	FinishWait     time.Duration
+	DirectReceiver bool // 免接入上传：远端接收端不关闭 PTY，收到接收端 ZFIN 即停止读取并保留尾随提示符
+	DirectSender   bool // 免接入下载：远端发送端不关闭 PTY，收到 OO 或双方 ZFIN 后非 OO 输出即停止读取并保留尾随提示符
 	StartSender    func(ctx context.Context) (PeerEndpoint, error)
 	OnProgress     func(transferred, total int64, retransmits int)
 }
@@ -45,6 +49,8 @@ type BridgeResult struct {
 	SenderOO     bool
 	Retransmits  int
 	Transferred  int64
+	FileInfo     ZFileInfo
+	Trailing     []byte
 }
 
 // Bridge 先等待接收端合法 ZRINIT，再启动发送端并执行经安全过滤器校验的双向有界转发。
@@ -79,6 +85,9 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 
 	var mu sync.Mutex
 	state := FilterState{}
+	var observedFile ZFileInfo
+	var trailing []byte
+	var directSenderDone bool
 	var lastProgressAt time.Time
 	lastActivity := time.Now()
 	var zfinBothAt time.Time
@@ -102,8 +111,11 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 		lastProgressAt = now
 		cur := state.CurrentOffset
 		retrans := state.Retransmits
-		mu.Unlock()
 		total := opts.Filter.ExpectedSize
+		if total < 0 && observedFile.HasSize {
+			total = observedFile.Size
+		}
+		mu.Unlock()
 		if total >= 0 && cur > total {
 			cur = total
 		}
@@ -114,6 +126,7 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 	zrinitReady := make(chan struct{})
 	var zrinitOnce sync.Once
 	recvFilter := NewStreamFilter(DirReceiverToSender, opts.Filter)
+	recvFilter.StopAfterZFIN = opts.DirectReceiver
 	recvFilter.OnFrame = func(_ StreamDirection, h Header) error {
 		touchActivity()
 		mu.Lock()
@@ -224,6 +237,7 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 
 	// 3. 构造发送端 -> 接收端过滤器，严格限制单文件与禁止命令帧。
 	sendFilter := NewStreamFilter(DirSenderToReceiver, opts.Filter)
+	sendFilter.StopAfterOO = opts.DirectSender
 	sendFilter.CanExpectOO = func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -232,8 +246,22 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 	sendFilter.OnOO = func() {
 		mu.Lock()
 		state.SenderOO = true
+		directSenderDone = true
 		mu.Unlock()
 		touchActivity()
+	}
+	sendFilter.OnNonOOAfterZFIN = func() {
+		mu.Lock()
+		directSenderDone = true
+		mu.Unlock()
+		touchActivity()
+	}
+	sendFilter.OnZFile = func(info ZFileInfo) error {
+		mu.Lock()
+		observedFile = info
+		mu.Unlock()
+		reportProgress(true)
+		return nil
 	}
 	sendFilter.OnFrame = func(_ StreamDirection, h Header) error {
 		touchActivity()
@@ -247,8 +275,12 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 			}
 		case ZEOF:
 			eofPos := int64(h.Position())
-			if opts.Filter.ExpectedSize >= 0 && eofPos != opts.Filter.ExpectedSize {
-				return fmt.Errorf("ZEOF 长度 %d 与源文件长度 %d 不符", eofPos, opts.Filter.ExpectedSize)
+			expSize := opts.Filter.ExpectedSize
+			if expSize < 0 && observedFile.HasSize {
+				expSize = observedFile.Size
+			}
+			if expSize >= 0 && eofPos != expSize {
+				return fmt.Errorf("ZEOF 长度 %d 与源文件长度 %d 不符", eofPos, expSize)
 			}
 			state.CurrentOffset = eofPos
 			if eofPos > state.MaxSentOffset {
@@ -309,9 +341,38 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 				}
 				mu.Unlock()
 				if bothZFIN {
+					if opts.DirectSender {
+						grace := min(finishWait, 1*time.Second)
+						if zfinElapsed >= grace {
+							// 双方已正常交换 ZFIN：仅关闭本地写端与本地读端，绝不调用 cancelSender() 向已结束远端写 CAN。
+							if receiver.CloseWrite != nil {
+								receiver.CloseWrite()
+							}
+							if sender.CloseRead != nil {
+								sender.CloseRead()
+							}
+							return
+						}
+						continue
+					}
 					if zfinElapsed >= finishWait {
-						cancel()
-						cancelBoth()
+						if receiver.CloseWrite != nil {
+							receiver.CloseWrite()
+						}
+						if sender.CloseWrite != nil {
+							sender.CloseWrite()
+						}
+						if receiver.CloseRead != nil || sender.CloseRead != nil {
+							if receiver.CloseRead != nil {
+								receiver.CloseRead()
+							}
+							if sender.CloseRead != nil {
+								sender.CloseRead()
+							}
+						} else {
+							cancel()
+							cancelBoth()
+						}
 						return
 					}
 					continue
@@ -377,6 +438,22 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 					recordErr(ferr)
 					return
 				}
+				if opts.DirectSender {
+					mu.Lock()
+					sDone := directSenderDone
+					mu.Unlock()
+					if sDone {
+						if rem := sendFilter.Remaining(); len(rem) > 0 {
+							mu.Lock()
+							trailing = append(trailing, rem...)
+							mu.Unlock()
+						}
+						if receiver.CloseWrite != nil {
+							receiver.CloseWrite()
+						}
+						return
+					}
+				}
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
@@ -424,6 +501,19 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 					recordErr(ferr)
 					return
 				}
+				if opts.DirectReceiver {
+					mu.Lock()
+					rZFIN := state.ReceiverZFIN
+					mu.Unlock()
+					if rZFIN {
+						if rem := recvFilter.Remaining(); len(rem) > 0 {
+							mu.Lock()
+							trailing = append(trailing, rem...)
+							mu.Unlock()
+						}
+						return
+					}
+				}
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
@@ -461,6 +551,8 @@ func Bridge(ctx context.Context, receiver PeerEndpoint, opts BridgeOptions) (Bri
 		SenderOO:     state.SenderOO,
 		Retransmits:  state.Retransmits,
 		Transferred:  state.CurrentOffset,
+		FileInfo:     observedFile,
+		Trailing:     trailing,
 	}
 	mu.Unlock()
 

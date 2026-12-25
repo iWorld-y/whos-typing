@@ -18,6 +18,14 @@ import (
 func (s *Session) Read(p []byte) (int, error) {
 	for {
 		s.mu.Lock()
+		if len(s.directReinject) != 0 {
+			reinject := s.directReinject
+			s.directReinject = nil
+			s.mu.Unlock()
+			s.readBuf = append(s.readBuf, reinject...)
+			s.parse(false)
+			continue
+		}
 		if len(s.parsed) != 0 {
 			n := copy(p, s.parsed)
 			s.parsed = s.parsed[n:]
@@ -43,6 +51,18 @@ func (s *Session) Read(p []byte) (int, error) {
 			s.feedOutput(buf[:n])
 		}
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				s.mu.Lock()
+				woke := s.readWake
+				if woke {
+					s.readWake = false
+					_ = s.pty.SetReadDeadline(time.Time{})
+				}
+				s.mu.Unlock()
+				if woke {
+					continue
+				}
+			}
 			s.parse(true)
 			s.onEnd()
 			s.mu.Lock()

@@ -22,6 +22,7 @@ const (
 // 发布状态常量。
 const (
 	PublishPublished    = "published"
+	PublishSent         = "sent" // 免接入上传协议发送完成（未核验远端落盘路径与远端 SHA-256）
 	PublishNotPublished = "not_published"
 	PublishUnknown      = "unknown"
 )
@@ -113,6 +114,21 @@ type TransferResult struct {
 func (r TransferResult) OK() bool {
 	return r.Success && r.PublishStatus == PublishPublished &&
 		(r.CleanupStatus == CleanupCleaned || r.CleanupStatus == CleanupNotNeeded)
+}
+
+// AutoDismissEligible 报告该次传输终态是否符合 GUI 成功提示 10 秒自动关闭条件。
+// 仅上传和下载适用；免接入上传按协议发送完成判定，已接入及免接入下载须确认发布，且均须清理正常或无需清理。
+func (r TransferResult) AutoDismissEligible() bool {
+	if r.Direction != TransferUpload && r.Direction != TransferDownload {
+		return false
+	}
+	if !r.Success || (r.CleanupStatus != CleanupCleaned && r.CleanupStatus != CleanupNotNeeded) {
+		return false
+	}
+	if r.Channel == "zmodem_direct" && r.Direction == TransferUpload {
+		return r.PublishStatus == PublishSent
+	}
+	return r.PublishStatus == PublishPublished
 }
 
 type transferWorkspace interface {

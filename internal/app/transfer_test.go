@@ -701,7 +701,7 @@ func TestGUIPaneTransferCancelTabSwitchBindingExpiryAndUnsolicitedHandshake(t *t
 				}
 				return samplePath, true, nil
 			},
-			pickDownloadFile: func(title, defaultName string) (string, bool, error) {
+			pickDownloadDir: func(title string) (string, bool, error) {
 				return "", false, nil
 			},
 		},
@@ -826,7 +826,7 @@ func TestWorkspaceViewNoTopBarTransferButtonAndContextMenuNoDeadlock(t *testing.
 				picked <- "upload"
 				return "", false, nil
 			},
-			pickDownloadFile: func(title, defaultName string) (string, bool, error) {
+			pickDownloadDir: func(title string) (string, bool, error) {
 				picked <- "download"
 				return "", false, nil
 			},
@@ -918,17 +918,19 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 	if err := os.WriteFile(localUpload, sampleData, 0600); err != nil {
 		t.Fatal(err)
 	}
-	localDownload := filepath.Join(tmpDir, "saved download.bin ")
+	downloadDir := filepath.Join(tmpDir, "dl-folder")
+	if err := os.Mkdir(downloadDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 
 	type dialogCall struct {
-		kind        string
-		defaultName string
+		kind string
 	}
 	dialogCh := make(chan dialogCall, 12)
 	var dialogRespMu sync.Mutex
 	var nextUploadPath string
 	var nextUploadOK bool
-	var nextDownloadPath string
+	var nextDownloadDir string
 	var nextDownloadOK bool
 	var gateMu sync.Mutex
 	dialogGate := make(chan struct{})
@@ -956,14 +958,14 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 				dialogRespMu.Unlock()
 				return p, ok, nil
 			},
-			pickDownloadFile: func(title, defaultName string) (string, bool, error) {
-				dialogCh <- dialogCall{kind: "download", defaultName: defaultName}
+			pickDownloadDir: func(title string) (string, bool, error) {
+				dialogCh <- dialogCall{kind: "download_dir"}
 				gateMu.Lock()
 				g := dialogGate
 				gateMu.Unlock()
 				<-g
 				dialogRespMu.Lock()
-				p, ok := nextDownloadPath, nextDownloadOK
+				p, ok := nextDownloadDir, nextDownloadOK
 				dialogRespMu.Unlock()
 				return p, ok, nil
 			},
@@ -1018,19 +1020,23 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 	runNextCommandMustSucceed(t, remotes[0].sh, "AFTER_PROMPT_RZ_CANCEL_OK")
 	_ = remotes[0].sh.ReleaseControl()
 
-	// 3. 真实端到端：在已接入 Bash 提示符手输带空格与结尾空格的 sz '目录/a b.txt ' -> 弹出保存框建议名保留空格 -> 取消后可续输。
+	// 3. 真实端到端：在已接入 Bash 提示符手输带空格与结尾空格的 sz '目录/a b.txt ' -> 弹出文件夹选择器 -> 确认框按所选文件夹拼接原名并保留尾空格 -> 取消后可续输。
 	dialogRespMu.Lock()
-	nextDownloadPath, nextDownloadOK = localDownload, true
+	nextDownloadDir, nextDownloadOK = downloadDir, true
 	dialogRespMu.Unlock()
 	if _, err := remotes[0].sh.Write([]byte("sz '目录/a b.txt '\r")); err != nil {
 		t.Fatal(err)
 	}
-	if call := waitDialog("真实输入 sz 带空格"); call.kind != "download" || call.defaultName != "a b.txt " {
-		t.Fatalf("sz 建议保存文件名必须保留中间与结尾空格: %+v", call)
+	if call := waitDialog("真实输入 sz 带空格"); call.kind != "download_dir" {
+		t.Fatalf("sz 应打开文件夹选择器: %+v", call)
 	}
 	conf := waitConfirm(remotes[0].pane)
-	if !strings.HasSuffix(conf.remotePath, "/目录/a b.txt ") || conf.localPath != localDownload {
-		t.Fatalf("sz 确认框路径应保留相对目录与结尾空格: remote=%q local=%q", conf.remotePath, conf.localPath)
+	if !strings.HasSuffix(conf.remotePath, "/目录/a b.txt ") || conf.localDir != downloadDir {
+		t.Fatalf("sz 确认框路径应保留相对目录与结尾空格并记录接收文件夹: remote=%q dir=%q", conf.remotePath, conf.localDir)
+	}
+	previewTarget, pErr := resolveAttachedDownloadLocalPath(conf.localDir, conf.remotePath)
+	if pErr != nil || previewTarget != filepath.Join(downloadDir, "a b.txt ") {
+		t.Fatalf("目标保存路径应自动保留原文件名及结尾空格: got=%q err=%v", previewTarget, pErr)
 	}
 	// 取消确认框后立即验证原 Bash 可继续执行普通命令。
 	ws.mu.Lock()
@@ -1045,9 +1051,8 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 		if _, err := remotes[0].sh.Write([]byte(badCmd)); err != nil {
 			t.Fatal(err)
 		}
-		call := waitDialog(badCmd)
-		if call.defaultName != "" {
-			t.Fatalf("非法路径 %q 不应给出误导性默认文件名: %+v", badCmd, call)
+		if call := waitDialog(badCmd); call.kind != "download_dir" {
+			t.Fatalf("下载应使用文件夹选择器: %+v", call)
 		}
 		c := waitConfirm(remotes[0].pane)
 		ws.mu.Lock()
@@ -1061,16 +1066,16 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 		}
 	}
 
-	// 5. 真实输入裸 sz：默认文件名为空，未补全远端源路径时拒绝提交。
+	// 5. 真实输入裸 sz：打开文件夹选择器，未补全远端源路径时拒绝提交。
 	if _, err := remotes[0].sh.Write([]byte("sz\r")); err != nil {
 		t.Fatal(err)
 	}
-	if call := waitDialog("真实输入裸 sz"); call.defaultName != "" {
-		t.Fatalf("裸 sz 默认文件名应为空: %+v", call)
+	if call := waitDialog("真实输入裸 sz"); call.kind != "download_dir" {
+		t.Fatalf("裸 sz 应打开文件夹选择器: %+v", call)
 	}
 	conf = waitConfirm(remotes[0].pane)
-	if conf.remotePath != "" {
-		t.Fatalf("裸 sz 远端源路径初始应为空，等待用户补全: %q", conf.remotePath)
+	if conf.remotePath != "" || conf.localDir != downloadDir {
+		t.Fatalf("裸 sz 远端源路径初始应为空且保留所选文件夹: remote=%q dir=%q", conf.remotePath, conf.localDir)
 	}
 	ws.mu.Lock()
 	view.submitPaneTransfer(conf)
@@ -1140,17 +1145,17 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 	ws.mu.Unlock()
 
 	dialogRespMu.Lock()
-	nextDownloadPath, nextDownloadOK = localDownload, true
+	nextDownloadDir, nextDownloadOK = downloadDir, true
 	dialogRespMu.Unlock()
 	if _, err := remotes[0].sh.Write([]byte("sz '" + remoteUploaded + "'\r")); err != nil {
 		t.Fatal(err)
 	}
-	if call := waitDialog("真实下载 sz"); call.defaultName != "app build.bin " {
-		t.Fatalf("真实下载 sz 默认文件名应保留结尾空格: %+v", call)
+	if call := waitDialog("真实下载 sz"); call.kind != "download_dir" {
+		t.Fatalf("真实下载 sz 应打开文件夹选择器: %+v", call)
 	}
 	dlConf := waitConfirm(remotes[0].pane)
-	if dlConf.remotePath != remoteUploaded {
-		t.Fatalf("真实下载 sz 远端路径应保留结尾空格: got=%q want=%q", dlConf.remotePath, remoteUploaded)
+	if dlConf.remotePath != remoteUploaded || dlConf.localDir != downloadDir {
+		t.Fatalf("真实下载 sz 远端路径与接收文件夹异常: remote=%q dir=%q", dlConf.remotePath, dlConf.localDir)
 	}
 	ws.mu.Lock()
 	view.submitPaneTransfer(dlConf)
@@ -1163,9 +1168,10 @@ func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
 	if !dlRes.OK() || dlRes.TargetSHA256 != wantSHA {
 		t.Fatalf("启用提示符回调后的真实单文件下载失败: %+v", dlRes)
 	}
-	gotLocalBytes, err := os.ReadFile(localDownload)
+	expectedDownloaded := filepath.Join(downloadDir, "app build.bin ")
+	gotLocalBytes, err := os.ReadFile(expectedDownloaded)
 	if err != nil || sha256Hex(gotLocalBytes) != wantSHA {
-		t.Fatalf("带结尾空格的本地落点文件校验失败: err=%v", err)
+		t.Fatalf("带结尾空格的本地文件夹落点文件校验失败 (%s): err=%v", expectedDownloaded, err)
 	}
 	runNextCommandMustSucceed(t, remotes[0].sh, "AFTER_PROMPT_REAL_TRANSFER_OK")
 	_ = remotes[0].sh.ReleaseControl()
