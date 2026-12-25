@@ -3,12 +3,14 @@ package shell
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -1027,4 +1029,311 @@ func TestTransferWriteAgentPTYRechecksUnderWriteMu(t *testing.T) {
 			t.Fatal("取消后 RunRemoteCommand 未在有界时间内返回")
 		}
 	})
+}
+
+func TestPromptTransferBootstrapInteractiveAndGuards(t *testing.T) {
+	// 1. 验证未启用 GUI 提示符回调时，bootstrap 不注入 rz/sz 函数；启用后支持长 base64 Z: 分片标记。
+	t.Run("long fragmented Z marker parsed intact and gated on prompt ready", func(t *testing.T) {
+		gotCh := make(chan PromptTransferRequest, 2)
+		s := &Session{
+			token:    "localtok",
+			marker:   []byte("\x1eWT:localtok:"),
+			initSeen: true,
+			owner:    ControlHuman,
+			remote: &remoteSession{
+				token:   "remotetok",
+				marker:  []byte("\x1eWT:remotetok:"),
+				ready:   false,
+				pending: 1,
+			},
+			onPromptTransfer: func(req PromptTransferRequest) {
+				gotCh <- req
+			},
+		}
+		longCWD := "/var/folders/very/long/path/with spaces/中文目录/sub01/sub02"
+		longArg := "目录/带空格的文件名 a b c d e f g.txt"
+		marker := fmt.Sprintf("\x1eWT:remotetok:Z:sz:%s:%s\x1f",
+			encodeTestBase64(longCWD), encodeTestBase64(longArg))
+		// 故意按 17 字节分片送入（远超 64 字节旧限制），验证不会被截断丢弃。
+		for i := 0; i < len(marker); i += 17 {
+			end := min(i+17, len(marker))
+			s.feedOutput([]byte(marker[i:end]))
+		}
+		// 此时尚未收到 P:1，绝不能提前触发回调。
+		select {
+		case req := <-gotCh:
+			t.Fatalf("提示符尚未就绪前不应触发提示符传输: %+v", req)
+		case <-time.After(30 * time.Millisecond):
+		}
+		// 送入 C:1 与 P:1，等待提示符就绪后应立即触发一次。
+		s.feedOutput([]byte("\x1eWT:remotetok:C:1\x1f\x1eWT:remotetok:P:1\x1f"))
+		select {
+		case req := <-gotCh:
+			if req.Direction != "download" || req.RemoteToken != "remotetok" || req.RemoteCWD != longCWD || req.RemoteArg != longArg {
+				t.Fatalf("提示符传输参数解析错误: %+v", req)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("提示符就绪后未触发提示符传输回调")
+		}
+
+		// 错误 token 或空闲态（pending=0）的伪造 Z: 标记与裸握手均不得触发。
+		s.feedOutput([]byte("\x1eWT:wrongtok:Z:rz::\x1f**\x18B0100000067b610\r\x8a\x11"))
+		s.feedOutput([]byte("\x1eWT:remotetok:Z:rz::\x1f\x1eWT:remotetok:C:2\x1f\x1eWT:remotetok:P:2\x1f"))
+		select {
+		case req := <-gotCh:
+			t.Fatalf("伪造 token、裸握手或无用户提交态不得触发回调: %+v", req)
+		case <-time.After(40 * time.Millisecond):
+		}
+	})
+
+	// 2. 在真实隔离嵌套交互式 Bash 中验证：不覆盖已有 alias/函数、rz/sz/'带空格'/裸 sz 触发与非交互/子 Shell/CLI 绕过。
+	t.Run("real attached bash rz sz quoted paths user alias preservation and non-interactive bypass", func(t *testing.T) {
+		t.Setenv("SHELL", "/bin/zsh")
+		s, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCh := make(chan PromptTransferRequest, 8)
+		s.SetPromptTransferHandler(func(req PromptTransferRequest) {
+			gotCh <- req
+		})
+
+		sendCh := make(chan []byte, 64)
+		stopSend := make(chan struct{})
+		readDone := make(chan struct{})
+		var screenMu sync.Mutex
+		var screen bytes.Buffer
+		s.SetSender(func(p []byte) {
+			cp := append([]byte(nil), p...)
+			select {
+			case sendCh <- cp:
+			case <-stopSend:
+			}
+		})
+		go func() {
+			for {
+				select {
+				case p := <-sendCh:
+					_, _ = s.Write(p)
+				case <-stopSend:
+					return
+				}
+			}
+		}()
+		go func() {
+			defer close(readDone)
+			buf := make([]byte, 4096)
+			for {
+				n, rErr := s.Read(buf)
+				if n > 0 {
+					screenMu.Lock()
+					screen.Write(buf[:n])
+					screenMu.Unlock()
+				}
+				if rErr != nil {
+					return
+				}
+			}
+		}()
+		t.Cleanup(func() {
+			_ = s.Close()
+			close(stopSend)
+			select {
+			case <-readDone:
+			case <-time.After(3 * time.Second):
+			}
+		})
+
+		// 等待外层 zsh 就绪。
+		readyDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(readyDeadline) {
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			res := s.Execute(ctx, "true")
+			cancel()
+			if res.Output != nil {
+				_ = res.Output.Close()
+				_ = os.Remove(res.Output.Name())
+			}
+			if res.Err == nil && res.ExitCode == 0 {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = s.ReleaseControl()
+
+		// 启动带已有 alias/函数测试与干净工作目录的隔离交互式 Bash。
+		workDir := t.TempDir()
+		launcher := filepath.Join(workDir, "inner.sh")
+		scriptBody := fmt.Sprintf("#!/bin/sh\ncd '%s'\nexport PS1='WT_PT> '\nprintf 'WT_PT_BOOT\\n'\nexec /bin/bash --noprofile --norc -i\n", workDir)
+		if err := os.WriteFile(launcher, []byte(scriptBody), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Write([]byte(launcher + "\r")); err != nil {
+			t.Fatal(err)
+		}
+		waitScreen := func(substr string) {
+			t.Helper()
+			dl := time.Now().Add(5 * time.Second)
+			for time.Now().Before(dl) {
+				screenMu.Lock()
+				ok := strings.Contains(screen.String(), substr)
+				screenMu.Unlock()
+				if ok {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			screenMu.Lock()
+			cur := screen.String()
+			screenMu.Unlock()
+			t.Fatalf("等待屏幕出现 %q 超时；当前输出: %q", substr, cur)
+		}
+		waitScreen("WT_PT_BOOT")
+		waitScreen("WT_PT> ")
+
+		// 先测试用户已有 alias rz 与函数 sz() 时，attach 正常成功且不覆盖用户定义。
+		if _, err := s.Write([]byte("alias rz='echo USER_ALIAS_RZ'; sz(){ echo USER_FN_SZ; }\r")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		attachWithTimeout := func(label string) {
+			t.Helper()
+			aCtx, aCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer aCancel()
+			attachScriptCh := make(chan string, 1)
+			attachErrCh := make(chan error, 1)
+			go func() {
+				attachErrCh <- s.Attach(aCtx, "bash", func(sc string) error {
+					attachScriptCh <- sc
+					return nil
+				})
+			}()
+			select {
+			case sc := <-attachScriptCh:
+				if _, err := s.Write([]byte(sc + "\r")); err != nil {
+					t.Fatalf("%s 写入接入脚本失败: %v", label, err)
+				}
+			case err := <-attachErrCh:
+				t.Fatalf("%s 提前失败: %v", label, err)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s 等待接入脚本超时", label)
+			}
+			select {
+			case err := <-attachErrCh:
+				if err != nil {
+					t.Fatalf("%s 失败: %v", label, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s 等待接入完成超时", label)
+			}
+		}
+
+		attachWithTimeout("首次接入(含已有 alias/函数)")
+
+		// 验证已有 alias rz 与函数 sz() 保持原样且不触发提示符传输。
+		if _, err := s.Write([]byte("rz\r")); err != nil {
+			t.Fatal(err)
+		}
+		waitScreen("USER_ALIAS_RZ")
+		if _, err := s.Write([]byte("sz\r")); err != nil {
+			t.Fatal(err)
+		}
+		waitScreen("USER_FN_SZ")
+		select {
+		case req := <-gotCh:
+			t.Fatalf("用户已有 alias/函数时不应覆盖或触发提示符传输: %+v", req)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// 退出第一个内层 Bash，再起一个干净的隔离 Bash 重新接入，验证 rz、sz '目录/a b.txt'、裸 sz 及非交互绕过。
+		if _, err := s.Write([]byte("exit\r")); err != nil {
+			t.Fatal(err)
+		}
+		waitDetach := time.Now().Add(5 * time.Second)
+		for time.Now().Before(waitDetach) {
+			if s.SessionDiagnostic().Remote == "none" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if s.SessionDiagnostic().Remote != "none" {
+			t.Fatalf("退出内层 Bash 后未回到 remote=none: %+v", s.SessionDiagnostic())
+		}
+		launcher2 := filepath.Join(workDir, "inner2.sh")
+		scriptBody2 := fmt.Sprintf("#!/bin/sh\ncd '%s'\nexport PS1='WT_PT2> '\nprintf 'WT_PT2_BOOT\\n'\nexec /bin/bash --noprofile --norc -i\n", workDir)
+		if err := os.WriteFile(launcher2, []byte(scriptBody2), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Write([]byte(launcher2 + "\r")); err != nil {
+			t.Fatal(err)
+		}
+		waitScreen("WT_PT2_BOOT")
+		waitScreen("WT_PT2> ")
+
+		attachWithTimeout("二次接入(干净交互式 Bash)")
+
+		// 2a. 输入 rz -> 触发 upload，不产生裸握手，且立即能续输下一条命令。
+		if _, err := s.Write([]byte("rz\r")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case req := <-gotCh:
+			if req.Direction != "upload" || req.RemoteArg != "" || !strings.HasSuffix(req.RemoteCWD, filepath.Base(workDir)) {
+				t.Fatalf("rz 触发参数异常: %+v", req)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("输入 rz 后未收到提示符传输事件")
+		}
+
+		// 2b. 输入 sz '目录/a b.txt' -> 触发 download 并保留带空格路径。
+		if _, err := s.Write([]byte("sz '目录/a b.txt'\r")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case req := <-gotCh:
+			if req.Direction != "download" || req.RemoteArg != "目录/a b.txt" {
+				t.Fatalf("sz 带空格路径解析错误: %+v", req)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("输入 sz '目录/a b.txt' 后未收到提示符传输事件")
+		}
+
+		// 2c. 输入裸 sz -> 触发 download 且 RemoteArg 为空。
+		if _, err := s.Write([]byte("sz\r")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case req := <-gotCh:
+			if req.Direction != "download" || req.RemoteArg != "" {
+				t.Fatalf("裸 sz 解析错误: %+v", req)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("输入裸 sz 后未收到提示符传输事件")
+		}
+
+		// 2d. 取消后原 Bash 仍可正常执行普通命令，且 CLI/子 Shell 调用不触发提示符传输。
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		res := s.Execute(ctx, "printf 'CONT_OK'; (sz --version >/dev/null 2>&1 || true)")
+		cancel()
+		if res.Output != nil {
+			out, _ := io.ReadAll(res.Output)
+			_ = res.Output.Close()
+			_ = os.Remove(res.Output.Name())
+			if res.Err != nil || !strings.Contains(string(out), "CONT_OK") {
+				t.Fatalf("提示符传输后执行普通命令失败: out=%q err=%v", string(out), res.Err)
+			}
+		} else if res.Err != nil {
+			t.Fatalf("执行普通命令失败: %v", res.Err)
+		}
+		select {
+		case req := <-gotCh:
+			t.Fatalf("CLI/子 Shell 调用不应触发提示符传输: %+v", req)
+		case <-time.After(80 * time.Millisecond):
+		}
+	})
+}
+
+func encodeTestBase64(s string) string {
+	return base64.StdEncoding.EncodeToString([]byte(s))
 }

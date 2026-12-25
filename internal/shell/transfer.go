@@ -34,6 +34,21 @@ type TransferBinding struct {
 	User        string
 }
 
+// PromptTransferRequest 表示用户在已接入的远端交互式 Bash 提示符主动提交 rz/sz 后触发的文件选择请求。
+type PromptTransferRequest struct {
+	Direction   string // "upload" 或 "download"
+	RemoteToken string // 本次远端接入代次令牌
+	RemoteCWD   string // 触发时的远端工作目录
+	RemoteArg   string // sz 传入的单个路径参数（rz 或裸 sz 为空）
+}
+
+// SetPromptTransferHandler 为 GUI 启用远端 Bash 提示符 rz/sz 临时命令入口及就绪回调；回调在独立协程触发且不得假设持锁。
+func (s *Session) SetPromptTransferHandler(fn func(PromptTransferRequest)) {
+	s.mu.Lock()
+	s.onPromptTransfer = fn
+	s.mu.Unlock()
+}
+
 type transferSession struct {
 	session            *Session
 	remote             *remoteSession

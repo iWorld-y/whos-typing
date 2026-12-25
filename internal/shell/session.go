@@ -77,6 +77,7 @@ type Session struct {
 	onState              func(bool)
 	owner                ControlOwner
 	onControl            func(ControlOwner)
+	onPromptTransfer     func(PromptTransferRequest)
 	titleContext         TitleContext
 	localTitle           *TitleContext
 	onTitle              func()

@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"whos-typing/internal/control"
 	"whos-typing/internal/hostidentity"
 	"whos-typing/internal/shell"
 	"whos-typing/internal/zmodem"
 )
+
+const transferSuccessAutoDismiss = 10 * time.Second
 
 type shellRemoteAdapter struct {
 	sessionID string
@@ -215,6 +218,7 @@ func (w *workspace) runTransferWithBinding(ctx context.Context, req control.Tran
 	}
 
 	progressState.finish(result)
+	w.scheduleAutoDismiss(progressState, result)
 	w.notifyUI()
 	return result
 }
@@ -224,10 +228,54 @@ func (w *workspace) showPaneTransferResult(p *pane, res control.TransferResult) 
 	st.finish(res)
 	w.mu.Lock()
 	if p != nil && w.panes[p.id] == p {
+		if p.transferProgress != nil && p.transferProgress != st {
+			p.transferProgress.cancelAutoDismiss()
+		}
 		p.transferProgress = st
 	}
 	w.mu.Unlock()
+	w.scheduleAutoDismiss(st, res)
 	w.notifyUI()
+}
+
+func (w *workspace) scheduleAutoDismiss(st *paneTransferProgress, res control.TransferResult) {
+	if st == nil {
+		return
+	}
+	// 仅上传/下载且确认发布且清理完成或无需清理的结果才启用 10 秒自动关闭。
+	if (res.Direction != control.TransferUpload && res.Direction != control.TransferDownload) || !res.OK() {
+		return
+	}
+	after := w.transferAfter
+	if after == nil {
+		after = func(d time.Duration, fn func()) func() {
+			timer := time.AfterFunc(d, fn)
+			return func() { timer.Stop() }
+		}
+	}
+	stop := after(transferSuccessAutoDismiss, func() {
+		w.autoDismissPaneProgress(st)
+	})
+	st.setAutoDismissStop(stop)
+}
+
+func (w *workspace) autoDismissPaneProgress(target *paneTransferProgress) {
+	if target == nil {
+		return
+	}
+	changed := false
+	w.mu.Lock()
+	for _, p := range w.panes {
+		if p.transferProgress == target {
+			target.dismiss()
+			p.transferProgress = nil
+			changed = true
+		}
+	}
+	w.mu.Unlock()
+	if changed {
+		w.notifyUI()
+	}
 }
 
 func (w *workspace) notifyUI() {
@@ -240,6 +288,9 @@ func (w *workspace) attachPaneProgress(endpoints []*boundEndpoint, st *paneTrans
 	w.mu.Lock()
 	for _, ep := range endpoints {
 		if w.panes[ep.id] == ep.pane {
+			if ep.pane.transferProgress != nil && ep.pane.transferProgress != st {
+				ep.pane.transferProgress.cancelAutoDismiss()
+			}
 			ep.pane.transferProgress = st
 		}
 	}

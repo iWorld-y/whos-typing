@@ -147,17 +147,6 @@ func (v *workspaceView) tabBar(c *ui.Context, w *workspace) {
 				v.openSettings()
 			}
 		}
-		if v.dialogs.pickUploadFile != nil || v.dialogs.pickDownloadFile != nil {
-			currentID := w.currentLocked()
-			ui.MenuButton(c.Key("file-transfer"), "传输", func(m *ui.Menu) {
-				if v.dialogs.pickUploadFile != nil && m.Item("上传文件…").Chosen() {
-					v.startPaneTransferLocked(currentID, "upload")
-				}
-				if v.dialogs.pickDownloadFile != nil && m.Item("下载文件…").Chosen() {
-					v.startPaneTransferLocked(currentID, "download")
-				}
-			}).KeepFocus().Shrink(0)
-		}
 		if len(w.tabs) == 0 {
 			return
 		}

@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
 	"whos-typing/internal/control"
 	"whos-typing/internal/hostidentity"
+	"whos-typing/internal/shell"
 )
 
 type pane struct {
@@ -37,6 +39,9 @@ type pane struct {
 
 func (p *pane) close() {
 	p.closeOnce.Do(func() {
+		if p.transferProgress != nil {
+			p.transferProgress.cancelAutoDismiss()
+		}
 		if p.cancel != nil {
 			p.cancel()
 		}
@@ -64,23 +69,25 @@ type workspaceTab struct {
 type paneFactory func(string, func(int)) (*pane, error)
 
 type workspace struct {
-	mu             sync.Mutex
-	shutdownOnce   sync.Once
-	tabs           []*workspaceTab
-	panes          map[string]*pane
-	selected       string
-	focusRequest   string
-	terminalFocus  string
-	blurPane       *pane
-	searchBlur     []*pane
-	stopping       bool
-	factory        paneFactory
-	managedFactory func(id string, onExit func(int), target, config string) (*pane, error)
-	ids            *idAllocator
-	notify         func(bool)
-	windowFocused  func() bool
-	onEmpty        func()
-	onError        func(*pane, error)
+	mu               sync.Mutex
+	shutdownOnce     sync.Once
+	tabs             []*workspaceTab
+	panes            map[string]*pane
+	selected         string
+	focusRequest     string
+	terminalFocus    string
+	blurPane         *pane
+	searchBlur       []*pane
+	stopping         bool
+	factory          paneFactory
+	managedFactory   func(id string, onExit func(int), target, config string) (*pane, error)
+	ids              *idAllocator
+	notify           func(bool)
+	windowFocused    func() bool
+	onEmpty          func()
+	onError          func(*pane, error)
+	onPromptTransfer func(paneID string, req shell.PromptTransferRequest)
+	transferAfter    func(time.Duration, func()) func()
 }
 
 func newWorkspace(ids *idAllocator, factory paneFactory) *workspace {

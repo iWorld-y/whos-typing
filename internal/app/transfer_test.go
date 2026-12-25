@@ -88,6 +88,10 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 }
 
 func makeAttachedRemoteWorkspace(t *testing.T, count int) (*workspace, []*realRemotePane) {
+	return makeAttachedRemoteWorkspaceWithPrompt(t, count, nil)
+}
+
+func makeAttachedRemoteWorkspaceWithPrompt(t *testing.T, count int, onPrompt func(paneID string, req shell.PromptTransferRequest)) (*workspace, []*realRemotePane) {
 	t.Helper()
 	if _, err := zmodem.FindLocalTool("sz"); err != nil {
 		t.Skipf("本机缺少 sz: %v", err)
@@ -104,6 +108,12 @@ func makeAttachedRemoteWorkspace(t *testing.T, count int) (*workspace, []*realRe
 		sh, err := shell.New(shDir)
 		if err != nil {
 			return nil, err
+		}
+		if onPrompt != nil {
+			paneID := id
+			sh.SetPromptTransferHandler(func(req shell.PromptTransferRequest) {
+				onPrompt(paneID, req)
+			})
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		rp := &realRemotePane{
@@ -191,10 +201,11 @@ func makeAttachedRemoteWorkspace(t *testing.T, count int) (*workspace, []*realRe
 		rp.waitScreen(t, marker, 8*time.Second)
 		rp.waitScreen(t, fmt.Sprintf("WT_P%d> ", i+1), 5*time.Second)
 
+		attachCtx, attachCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		scriptCh := make(chan string, 1)
 		attachDone := make(chan error, 1)
 		go func() {
-			attachDone <- rp.sh.Attach(context.Background(), "bash", func(script string) error {
+			attachDone <- rp.sh.Attach(attachCtx, "bash", func(script string) error {
 				scriptCh <- script
 				return nil
 			})
@@ -203,19 +214,24 @@ func makeAttachedRemoteWorkspace(t *testing.T, count int) (*workspace, []*realRe
 		select {
 		case script = <-scriptCh:
 		case err := <-attachDone:
+			attachCancel()
 			t.Fatalf("会话 %d 接入提前失败: %v", i+1, err)
 		case <-time.After(5 * time.Second):
+			attachCancel()
 			t.Fatalf("会话 %d 未生成接入命令", i+1)
 		}
 		if _, err := rp.sh.Write([]byte(script + "\r")); err != nil {
+			attachCancel()
 			t.Fatal(err)
 		}
 		select {
 		case err := <-attachDone:
+			attachCancel()
 			if err != nil {
 				t.Fatalf("会话 %d 远端接入失败: %v", i+1, err)
 			}
 		case <-time.After(8 * time.Second):
+			attachCancel()
 			t.Fatalf("会话 %d 远端接入超时", i+1)
 		}
 		rp.waitReady(t, 5*time.Second)
@@ -794,7 +810,7 @@ func TestGUIPaneTransferCancelTabSwitchBindingExpiryAndUnsolicitedHandshake(t *t
 	}
 }
 
-func TestWorkspaceViewTitleBarMenuButtonNoDeadlock(t *testing.T) {
+func TestWorkspaceViewNoTopBarTransferButtonAndContextMenuNoDeadlock(t *testing.T) {
 	ws, remotes := makeAttachedRemoteWorkspace(t, 2)
 	s1 := remotes[0].pane.id
 	if err := ws.FocusSession(s1); err != nil {
@@ -821,6 +837,15 @@ func TestWorkspaceViewTitleBarMenuButtonNoDeadlock(t *testing.T) {
 	tester.SetFocused(true)
 	tester.Frame()
 
+	// 1. 顶栏不得再显示“传输”按钮。
+	if tester.HasText("传输") {
+		t.Fatalf("顶栏不应再显示“传输”按钮，当前文本: %v", tester.Texts())
+	}
+	if err := tester.Click("传输"); err == nil {
+		t.Fatal("顶栏不应存在可点击的“传输”按钮")
+	}
+
+	// 2. 窗格标签右键菜单保留“上传文件…”和“下载文件…”，且在已持有 w.mu 的视图回调内无死锁。
 	for _, tc := range []struct {
 		item string
 		want string
@@ -830,23 +855,19 @@ func TestWorkspaceViewTitleBarMenuButtonNoDeadlock(t *testing.T) {
 	} {
 		done := make(chan error, 1)
 		go func() {
-			if err := tester.Click("传输"); err != nil {
-				done <- err
-				return
-			}
-			if err := tester.ChooseMenuItem(tc.item); err != nil {
-				done <- err
-				return
-			}
+			// 在持 w.mu 状态下同步调用 startPaneTransferLocked 验证同锁路径不死锁。
+			ws.mu.Lock()
+			view.startPaneTransferLocked(s1, tc.want)
+			ws.mu.Unlock()
 			done <- nil
 		}()
 		select {
 		case err := <-done:
 			if err != nil {
-				t.Fatalf("点击标题栏菜单 %s 失败: %v", tc.item, err)
+				t.Fatalf("调用右键传输菜单 %s 失败: %v", tc.item, err)
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatalf("点击标题栏 MenuButton(%s) 触发了 w.mu 同锁死锁！", tc.item)
+			t.Fatalf("右键传输回调 %s 触发了 w.mu 同锁死锁", tc.item)
 		}
 		select {
 		case got := <-picked:
@@ -854,8 +875,567 @@ func TestWorkspaceViewTitleBarMenuButtonNoDeadlock(t *testing.T) {
 				t.Fatalf("触发方向 = %q，期望 %q", got, tc.want)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatalf("选择菜单 %s 后未打开对应选择器", tc.item)
+			t.Fatalf("选择 %s 后未打开对应选择器", tc.item)
 		}
+	}
+}
+
+func TestPromptInitiatedTransferDialogFlowAndSafety(t *testing.T) {
+	// 0. 路径解析边界单元测试：支持 ./file、保留合法结尾空格、严禁静默折叠 .. 或剥离尾斜杠。
+	if got := resolvePromptDownloadRemotePath("/srv/work", "./file.txt"); got != "/srv/work/file.txt" {
+		t.Fatalf("./file.txt 应解析为 /srv/work/file.txt，实际 %q", got)
+	}
+	if got := resolvePromptDownloadRemotePath("/srv/work", "目录/a b.txt "); got != "/srv/work/目录/a b.txt " {
+		t.Fatalf("带结尾空格的合法文件名必须原样保留，实际 %q", got)
+	}
+	if got := resolvePromptDownloadRemotePath("/srv/work", "link/../a.txt"); control.ValidateRemotePath(got) == nil {
+		t.Fatalf("含 .. 的相对路径绝不能默默折叠为另一合法路径: got=%q", got)
+	}
+	if got := resolvePromptDownloadRemotePath("/srv/work", "dir/"); control.ValidateRemotePath(got) == nil {
+		t.Fatalf("含尾斜杠的路径绝不能默默剥离斜杠变成文件: got=%q", got)
+	}
+	if got := suggestRemotePath("", "/tmp/a.bin"); got != "" {
+		t.Fatalf("远端目录无法确认时不得猜测根路径，应留空让用户填写: %q", got)
+	}
+	if got := suggestRemotePath("/srv/work/", "/tmp/trail .bin "); got != "/srv/work/trail .bin " {
+		t.Fatalf("suggestRemotePath 必须保留合法结尾空格: %q", got)
+	}
+	if got := resolvePromptDownloadRemotePath("", "目录/a b.txt"); got != "" {
+		t.Fatalf("远端目录无法确认时相对下载路径应留空让用户填写: %q", got)
+	}
+
+	// 1. 接入前即绑定 GUI 提示符回调，使真实隔离 Bash 安装 __wt_ztr 临时入口。
+	var viewRef atomic.Pointer[workspaceView]
+	ws, remotes := makeAttachedRemoteWorkspaceWithPrompt(t, 2, func(paneID string, req shell.PromptTransferRequest) {
+		if v := viewRef.Load(); v != nil {
+			v.handlePromptTransfer(paneID, req)
+		}
+	})
+	s1, s2 := remotes[0].pane.id, remotes[1].pane.id
+	tmpDir := t.TempDir()
+	localUpload := filepath.Join(tmpDir, "app build.bin ") // 含中间与结尾空格的合法文件名
+	sampleData := all256BytesSample(8)                     // 2048 字节全字节值样本
+	if err := os.WriteFile(localUpload, sampleData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	localDownload := filepath.Join(tmpDir, "saved download.bin ")
+
+	type dialogCall struct {
+		kind        string
+		defaultName string
+	}
+	dialogCh := make(chan dialogCall, 12)
+	var dialogRespMu sync.Mutex
+	var nextUploadPath string
+	var nextUploadOK bool
+	var nextDownloadPath string
+	var nextDownloadOK bool
+	var gateMu sync.Mutex
+	dialogGate := make(chan struct{})
+	close(dialogGate)
+
+	var updateMu sync.Mutex
+	var updateCalls atomic.Int32
+	view := &workspaceView{
+		workspace: ws,
+		update: func(fn func()) {
+			updateCalls.Add(1)
+			updateMu.Lock()
+			defer updateMu.Unlock()
+			fn()
+		},
+		dialogs: fileDialogHooks{
+			pickUploadFile: func(title string) (string, bool, error) {
+				dialogCh <- dialogCall{kind: "upload"}
+				gateMu.Lock()
+				g := dialogGate
+				gateMu.Unlock()
+				<-g
+				dialogRespMu.Lock()
+				p, ok := nextUploadPath, nextUploadOK
+				dialogRespMu.Unlock()
+				return p, ok, nil
+			},
+			pickDownloadFile: func(title, defaultName string) (string, bool, error) {
+				dialogCh <- dialogCall{kind: "download", defaultName: defaultName}
+				gateMu.Lock()
+				g := dialogGate
+				gateMu.Unlock()
+				<-g
+				dialogRespMu.Lock()
+				p, ok := nextDownloadPath, nextDownloadOK
+				dialogRespMu.Unlock()
+				return p, ok, nil
+			},
+		},
+	}
+	ws.onPromptTransfer = view.handlePromptTransfer
+	viewRef.Store(view)
+
+	waitDialog := func(label string) dialogCall {
+		t.Helper()
+		select {
+		case c := <-dialogCh:
+			return c
+		case <-time.After(5 * time.Second):
+			t.Fatalf("等待 %s 打开文件选择框超时", label)
+			return dialogCall{}
+		}
+	}
+	waitConfirm := func(p *pane) *paneTransferConfirm {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			ws.mu.Lock()
+			c := p.transferConfirm
+			ws.mu.Unlock()
+			if c != nil {
+				return c
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("等待窗格 %s 出现确认框超时", p.id)
+		return nil
+	}
+
+	// 2. 真实端到端：在已接入 Bash 提示符手输 rz -> 弹出上传框 -> 取消 -> 不启动工具且可立即续输普通命令。
+	dialogRespMu.Lock()
+	nextUploadPath, nextUploadOK = "", false
+	dialogRespMu.Unlock()
+	if _, err := remotes[0].sh.Write([]byte("rz\r")); err != nil {
+		t.Fatal(err)
+	}
+	if call := waitDialog("真实输入 rz"); call.kind != "upload" {
+		t.Fatalf("rz 应打开上传文件选择框: %+v", call)
+	}
+	time.Sleep(40 * time.Millisecond)
+	ws.mu.Lock()
+	if remotes[0].pane.transferConfirm != nil || remotes[0].pane.transferProgress != nil {
+		ws.mu.Unlock()
+		t.Fatal("取消 rz 选择后不应挂载确认框或启动传输")
+	}
+	ws.mu.Unlock()
+	runNextCommandMustSucceed(t, remotes[0].sh, "AFTER_PROMPT_RZ_CANCEL_OK")
+	_ = remotes[0].sh.ReleaseControl()
+
+	// 3. 真实端到端：在已接入 Bash 提示符手输带空格与结尾空格的 sz '目录/a b.txt ' -> 弹出保存框建议名保留空格 -> 取消后可续输。
+	dialogRespMu.Lock()
+	nextDownloadPath, nextDownloadOK = localDownload, true
+	dialogRespMu.Unlock()
+	if _, err := remotes[0].sh.Write([]byte("sz '目录/a b.txt '\r")); err != nil {
+		t.Fatal(err)
+	}
+	if call := waitDialog("真实输入 sz 带空格"); call.kind != "download" || call.defaultName != "a b.txt " {
+		t.Fatalf("sz 建议保存文件名必须保留中间与结尾空格: %+v", call)
+	}
+	conf := waitConfirm(remotes[0].pane)
+	if !strings.HasSuffix(conf.remotePath, "/目录/a b.txt ") || conf.localPath != localDownload {
+		t.Fatalf("sz 确认框路径应保留相对目录与结尾空格: remote=%q local=%q", conf.remotePath, conf.localPath)
+	}
+	// 取消确认框后立即验证原 Bash 可继续执行普通命令。
+	ws.mu.Lock()
+	conf.closed = true
+	remotes[0].pane.transferConfirm = nil
+	ws.mu.Unlock()
+	runNextCommandMustSucceed(t, remotes[0].sh, "AFTER_PROMPT_SZ_CANCEL_OK")
+	_ = remotes[0].sh.ReleaseControl()
+
+	// 4. 真实输入含 .. 和尾斜杠的 sz：绝不能默默折叠为另一合法路径，点击提交时必须被 ValidateRemotePath 拒绝。
+	for _, badCmd := range []string{"sz 'link/../a.txt'\r", "sz 'dir/'\r"} {
+		if _, err := remotes[0].sh.Write([]byte(badCmd)); err != nil {
+			t.Fatal(err)
+		}
+		call := waitDialog(badCmd)
+		if call.defaultName != "" {
+			t.Fatalf("非法路径 %q 不应给出误导性默认文件名: %+v", badCmd, call)
+		}
+		c := waitConfirm(remotes[0].pane)
+		ws.mu.Lock()
+		view.submitPaneTransfer(c)
+		errMsg := c.errMessage
+		c.closed = true
+		remotes[0].pane.transferConfirm = nil
+		ws.mu.Unlock()
+		if errMsg == "" {
+			t.Fatalf("含 .. 或尾斜杠的 %q 必须被校验拒绝而不能静默提交", badCmd)
+		}
+	}
+
+	// 5. 真实输入裸 sz：默认文件名为空，未补全远端源路径时拒绝提交。
+	if _, err := remotes[0].sh.Write([]byte("sz\r")); err != nil {
+		t.Fatal(err)
+	}
+	if call := waitDialog("真实输入裸 sz"); call.defaultName != "" {
+		t.Fatalf("裸 sz 默认文件名应为空: %+v", call)
+	}
+	conf = waitConfirm(remotes[0].pane)
+	if conf.remotePath != "" {
+		t.Fatalf("裸 sz 远端源路径初始应为空，等待用户补全: %q", conf.remotePath)
+	}
+	ws.mu.Lock()
+	view.submitPaneTransfer(conf)
+	errMsg := conf.errMessage
+	conf.closed = true
+	remotes[0].pane.transferConfirm = nil
+	ws.mu.Unlock()
+	if errMsg == "" {
+		t.Fatal("裸 sz 未补全远端源路径时不得启动下载")
+	}
+
+	// 6. 在启用提示符回调的隔离远端 Bash 上经真实 GUI 确认路径提交（submitPaneTransfer）单文件上传与下载（文件名含结尾空格），
+	// 证明 GUI bootstrap 临时 rz/sz 入口绝不干扰内部 ZMODEM 工具收发，且 submitPaneTransfer 不截断结尾空格。
+	remoteDir := t.TempDir()
+	remoteUploaded := filepath.Join(remoteDir, "app build.bin ")
+	wantSHA := sha256Hex(sampleData)
+
+	dialogRespMu.Lock()
+	nextUploadPath, nextUploadOK = localUpload, true
+	dialogRespMu.Unlock()
+	if _, err := remotes[0].sh.Write([]byte("rz\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitDialog("真实上传 rz")
+	upConf := waitConfirm(remotes[0].pane)
+	ws.mu.Lock()
+	upConf.remotePath = remoteUploaded
+	view.submitPaneTransfer(upConf)
+	upSubmitErr := upConf.errMessage
+	ws.mu.Unlock()
+	if upSubmitErr != "" {
+		t.Fatalf("submitPaneTransfer 提交带结尾空格路径失败: %q", upSubmitErr)
+	}
+	waitTransferDone := func(label string) control.TransferResult {
+		t.Helper()
+		dl := time.Now().Add(30 * time.Second)
+		for time.Now().Before(dl) {
+			ws.mu.Lock()
+			pr := remotes[0].pane.transferProgress
+			ws.mu.Unlock()
+			if pr != nil {
+				pr.mu.Lock()
+				done, res := pr.done, pr.result
+				pr.mu.Unlock()
+				if done {
+					return res
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("等待 %s 完成超时", label)
+		return control.TransferResult{}
+	}
+	upRes := waitTransferDone("启用提示符回调后的真实 GUI 上传")
+	if !upRes.OK() || upRes.TargetSHA256 != wantSHA {
+		t.Fatalf("启用提示符回调后的真实单文件上传失败: %+v", upRes)
+	}
+	gotRemoteBytes, err := os.ReadFile(remoteUploaded)
+	if err != nil || sha256Hex(gotRemoteBytes) != wantSHA {
+		t.Fatalf("带结尾空格的远端落点文件校验失败（确认未被 TrimSpace 改名）: err=%v", err)
+	}
+	ws.mu.Lock()
+	if remotes[0].pane.transferProgress != nil {
+		remotes[0].pane.transferProgress.dismiss()
+		remotes[0].pane.transferProgress = nil
+	}
+	ws.mu.Unlock()
+
+	dialogRespMu.Lock()
+	nextDownloadPath, nextDownloadOK = localDownload, true
+	dialogRespMu.Unlock()
+	if _, err := remotes[0].sh.Write([]byte("sz '" + remoteUploaded + "'\r")); err != nil {
+		t.Fatal(err)
+	}
+	if call := waitDialog("真实下载 sz"); call.defaultName != "app build.bin " {
+		t.Fatalf("真实下载 sz 默认文件名应保留结尾空格: %+v", call)
+	}
+	dlConf := waitConfirm(remotes[0].pane)
+	if dlConf.remotePath != remoteUploaded {
+		t.Fatalf("真实下载 sz 远端路径应保留结尾空格: got=%q want=%q", dlConf.remotePath, remoteUploaded)
+	}
+	ws.mu.Lock()
+	view.submitPaneTransfer(dlConf)
+	dlSubmitErr := dlConf.errMessage
+	ws.mu.Unlock()
+	if dlSubmitErr != "" {
+		t.Fatalf("submitPaneTransfer 提交真实下载失败: %q", dlSubmitErr)
+	}
+	dlRes := waitTransferDone("启用提示符回调后的真实 GUI 下载")
+	if !dlRes.OK() || dlRes.TargetSHA256 != wantSHA {
+		t.Fatalf("启用提示符回调后的真实单文件下载失败: %+v", dlRes)
+	}
+	gotLocalBytes, err := os.ReadFile(localDownload)
+	if err != nil || sha256Hex(gotLocalBytes) != wantSHA {
+		t.Fatalf("带结尾空格的本地落点文件校验失败: err=%v", err)
+	}
+	runNextCommandMustSucceed(t, remotes[0].sh, "AFTER_PROMPT_REAL_TRANSFER_OK")
+	_ = remotes[0].sh.ReleaseControl()
+
+	// 7. 清理已完成成功提示后验证：选择期间切换标签到 s2 确认框仍只挂在原发起窗格 s1；
+	// 旧/不匹配 RemoteToken 必须经 v.update 在 UI 线程报告错误且不打开选择框。
+	ws.mu.Lock()
+	if remotes[0].pane.transferProgress != nil {
+		remotes[0].pane.transferProgress.dismiss()
+		remotes[0].pane.transferProgress = nil
+	}
+	ws.mu.Unlock()
+
+	binding1, _, err := remotes[0].sh.CaptureTransferBinding()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeUpdateCalls := updateCalls.Load()
+	view.handlePromptTransfer(s1, shell.PromptTransferRequest{
+		Direction:   control.TransferUpload,
+		RemoteToken: "stale-token",
+		RemoteCWD:   "/srv/work",
+	})
+	if updateCalls.Load() <= beforeUpdateCalls {
+		t.Fatal("handlePromptTransfer 必须经 v.update 在 UI 线程更新状态并触发重绘")
+	}
+	updateMu.Lock()
+	staleMsg := view.message
+	updateMu.Unlock()
+	if !strings.Contains(staleMsg, "代次") {
+		t.Fatalf("旧 token 错误应通过 UI 线程写入 v.message: %q", staleMsg)
+	}
+	select {
+	case c := <-dialogCh:
+		t.Fatalf("绑定代次不符时不得打开文件选择框: %+v", c)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	dialogRespMu.Lock()
+	nextUploadPath, nextUploadOK = localUpload, true
+	dialogRespMu.Unlock()
+	gateMu.Lock()
+	dialogGate = make(chan struct{})
+	g1 := dialogGate
+	gateMu.Unlock()
+	if _, err := remotes[0].sh.Write([]byte("rz\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitDialog("切标签场景 rz")
+	if err := ws.FocusSession(s2); err != nil {
+		t.Fatal(err)
+	}
+	close(g1)
+	conf = waitConfirm(remotes[0].pane)
+	ws.mu.Lock()
+	s2Confirm := remotes[1].pane.transferConfirm
+	conf.closed = true
+	remotes[0].pane.transferConfirm = nil
+	ws.mu.Unlock()
+	if conf.sessionID != s1 || s2Confirm != nil {
+		t.Fatalf("切换标签后确认框仍须绑定在原窗格 s1: conf=%+v s2=%v", conf, s2Confirm)
+	}
+
+	// 8. 选择框打开期间原窗格远端退出/绑定失效，返回后必须中止且不挂载确认框。
+	gateMu.Lock()
+	dialogGate = make(chan struct{})
+	g2 := dialogGate
+	gateMu.Unlock()
+	if _, err := remotes[0].sh.Write([]byte("rz\r")); err != nil {
+		t.Fatal(err)
+	}
+	waitDialog("断线失效场景 rz")
+	if _, err := remotes[0].sh.Write([]byte("exit\r")); err != nil {
+		t.Fatal(err)
+	}
+	detachDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(detachDeadline) {
+		if remotes[0].sh.SessionDiagnostic().Remote == "none" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	close(g2)
+	time.Sleep(60 * time.Millisecond)
+	ws.mu.Lock()
+	staleConfirm := remotes[0].pane.transferConfirm
+	ws.mu.Unlock()
+	if staleConfirm != nil {
+		t.Fatalf("选择期间远端退出失效后不得挂载确认框: %+v", staleConfirm)
+	}
+	_ = binding1
+}
+
+func TestTransferSuccessAutoDismissAfter10Seconds(t *testing.T) {
+	type fakeTimer struct {
+		dur     time.Duration
+		fn      func()
+		stopped bool
+	}
+	var mu sync.Mutex
+	var timers []*fakeTimer
+
+	ws := newWorkspace(testIDs(t), func(id string, onExit func(int)) (*pane, error) {
+		ctx, cancel := context.WithCancel(context.Background())
+		return &pane{id: id, ctx: ctx, cancel: cancel, view: &controlView{}}, nil
+	})
+	t.Cleanup(ws.shutdown)
+	ws.transferAfter = func(d time.Duration, fn func()) func() {
+		ft := &fakeTimer{dur: d, fn: fn}
+		mu.Lock()
+		timers = append(timers, ft)
+		mu.Unlock()
+		return func() {
+			mu.Lock()
+			ft.stopped = true
+			mu.Unlock()
+		}
+	}
+
+	c1, err := ws.NewTab(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := ws.NewTab(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.mu.Lock()
+	p1, p2 := ws.panes[c1.SessionID], ws.panes[c2.SessionID]
+	ws.mu.Unlock()
+
+	view := &workspaceView{workspace: ws, update: func(fn func()) { fn() }}
+	tester := ui.NewTester(func(c *ui.Context) {
+		ws.mu.Lock()
+		defer ws.mu.Unlock()
+		view.viewPaneTransfer(c, p1)
+	}, 640, 360)
+
+	// 1. 上传成功且清理完成 -> 恰好注册 10s 计时器；期间点击、失焦、切换标签均不重置也不取消；到期后自动关闭。
+	upOK := control.TransferResult{
+		Direction:     control.TransferUpload,
+		Phase:         "done",
+		Success:       true,
+		FileBytes:     128,
+		PublishStatus: control.PublishPublished,
+		CleanupStatus: control.CleanupCleaned,
+		Message:       "上传完成",
+	}
+	ws.showPaneTransferResult(p1, upOK)
+	mu.Lock()
+	if len(timers) != 1 || timers[0].dur != 10*time.Second || timers[0].stopped {
+		mu.Unlock()
+		t.Fatalf("上传成功应注册 10s 自动关闭计时器: %+v", timers)
+	}
+	t1 := timers[0]
+	mu.Unlock()
+
+	// 点击提示区域、失焦、切换标签到 p2 再切回，都不应新增或重置计时器。
+	tester.SetFocused(true)
+	tester.Frame()
+	if !tester.HasText("上传完成") {
+		t.Fatalf("成功提示未展示: %v", tester.Texts())
+	}
+	_ = tester.Click("上传完成")
+	tester.SetFocused(false)
+	_ = ws.FocusSession(p2.id)
+	_ = ws.FocusSession(p1.id)
+	tester.Frame()
+	mu.Lock()
+	if len(timers) != 1 || t1.stopped {
+		mu.Unlock()
+		t.Fatalf("用户交互/失焦/切换标签不应重置或取消成功计时器: count=%d stopped=%t", len(timers), t1.stopped)
+	}
+	mu.Unlock()
+
+	// 10s 到期触发自动关闭。
+	t1.fn()
+	ws.mu.Lock()
+	afterAuto := p1.transferProgress
+	ws.mu.Unlock()
+	if afterAuto != nil {
+		t.Fatal("10 秒到期后应自动关闭成功提示")
+	}
+
+	// 2. 下载成功且无需清理 -> 同样 10s 自动关闭；用户提前手动点击“关闭”后停止计时器，旧回调再触发也不影响后续结果。
+	dlOK := control.TransferResult{
+		Direction:     control.TransferDownload,
+		Phase:         "done",
+		Success:       true,
+		FileBytes:     64,
+		PublishStatus: control.PublishPublished,
+		CleanupStatus: control.CleanupNotNeeded,
+		Message:       "下载完成",
+	}
+	ws.showPaneTransferResult(p1, dlOK)
+	mu.Lock()
+	if len(timers) != 2 || timers[1].dur != 10*time.Second {
+		mu.Unlock()
+		t.Fatalf("下载成功应注册 10s 计时器: %+v", timers)
+	}
+	t2 := timers[1]
+	mu.Unlock()
+
+	tester.Frame()
+	if err := tester.Click("关闭"); err != nil {
+		t.Fatalf("手动点击关闭失败: %v", err)
+	}
+	tester.Frame()
+	mu.Lock()
+	stoppedAfterManual := t2.stopped
+	mu.Unlock()
+	if !stoppedAfterManual {
+		t.Fatal("手动提前关闭应停止原计时器")
+	}
+
+	// 3. 连续传输：p1 开始新进度，旧计时器回调即使再触发也不得关闭新进度或影响 p2。
+	ws.showPaneTransferResult(p1, upOK)
+	mu.Lock()
+	t3 := timers[len(timers)-1]
+	mu.Unlock()
+	newProg := newPaneTransferProgress(control.TransferUpload, nil)
+	ws.attachPaneProgress([]*boundEndpoint{{id: p1.id, pane: p1}}, newProg)
+	ws.showPaneTransferResult(p2, dlOK)
+	mu.Lock()
+	t3Stopped := t3.stopped
+	mu.Unlock()
+	if !t3Stopped {
+		t.Fatal("同一窗格发起新传输时应停止上一次成功计时器")
+	}
+	t3.fn()
+	t2.fn()
+	ws.mu.Lock()
+	if p1.transferProgress != newProg || p2.transferProgress == nil {
+		ws.mu.Unlock()
+		t.Fatal("旧计时器到期不得影响新传输进度或其他窗格")
+	}
+	ws.mu.Unlock()
+
+	// 4. 窗格销毁应停止其成功计时器且旧回调触发不崩溃。
+	mu.Lock()
+	tP2 := timers[len(timers)-1]
+	mu.Unlock()
+	ws.remove(p2.id, nil)
+	mu.Lock()
+	p2TimerStopped := tP2.stopped
+	mu.Unlock()
+	if !p2TimerStopped {
+		t.Fatal("销毁窗格时应停止其成功自动关闭计时器")
+	}
+	tP2.fn()
+
+	// 5. 失败、取消、发布未知、清理失败/未知以及跨会话复制均不得注册成功自动关闭计时器。
+	mu.Lock()
+	baseTimers := len(timers)
+	mu.Unlock()
+	for _, nonEligible := range []control.TransferResult{
+		{Direction: control.TransferUpload, Success: false, PublishStatus: control.PublishNotPublished, CleanupStatus: control.CleanupCleaned, Reason: "verify_failed"},
+		{Direction: control.TransferDownload, Success: false, PublishStatus: control.PublishNotPublished, CleanupStatus: control.CleanupNotNeeded, Reason: "cancelled"},
+		{Direction: control.TransferUpload, Success: false, PublishStatus: control.PublishUnknown, CleanupStatus: control.CleanupUnknown, Reason: "publish_unknown"},
+		{Direction: control.TransferUpload, Success: true, PublishStatus: control.PublishPublished, CleanupStatus: control.CleanupFailed},
+		{Direction: control.TransferDownload, Success: true, PublishStatus: control.PublishPublished, CleanupStatus: control.CleanupUnknown},
+		{Direction: control.TransferCopy, Success: true, PublishStatus: control.PublishPublished, CleanupStatus: control.CleanupCleaned},
+	} {
+		ws.showPaneTransferResult(p1, nonEligible)
+	}
+	mu.Lock()
+	afterNonEligible := len(timers)
+	mu.Unlock()
+	if afterNonEligible != baseTimers {
+		t.Fatalf("失败/取消/未知/清理异常/跨会话复制不应启动 10s 自动关闭计时器: before=%d after=%d", baseTimers, afterNonEligible)
 	}
 }
 

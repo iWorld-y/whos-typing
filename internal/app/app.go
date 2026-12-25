@@ -87,6 +87,7 @@ func Run() error {
 		}
 		view.workspace = ws
 		view.openSettings = settingsWindow.open
+		ws.onPromptTransfer = view.handlePromptTransfer
 		view.dialogs = fileDialogHooks{
 			pickUploadFile: func(title string) (string, bool, error) {
 				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{

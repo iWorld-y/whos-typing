@@ -51,6 +51,7 @@ type paneTransferProgress struct {
 	dismissed        bool
 	result           control.TransferResult
 	cancel           context.CancelFunc
+	stopAutoDismiss  func()
 }
 
 func newPaneTransferProgress(direction string, cancel context.CancelFunc) *paneTransferProgress {
@@ -134,10 +135,42 @@ func (p *paneTransferProgress) requestCancel() {
 	}
 }
 
+func (p *paneTransferProgress) setAutoDismissStop(stop func()) {
+	p.mu.Lock()
+	if p.dismissed {
+		p.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		return
+	}
+	old := p.stopAutoDismiss
+	p.stopAutoDismiss = stop
+	p.mu.Unlock()
+	if old != nil {
+		old()
+	}
+}
+
+func (p *paneTransferProgress) cancelAutoDismiss() {
+	p.mu.Lock()
+	stop := p.stopAutoDismiss
+	p.stopAutoDismiss = nil
+	p.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
 func (p *paneTransferProgress) dismiss() {
 	p.mu.Lock()
 	p.dismissed = true
+	stop := p.stopAutoDismiss
+	p.stopAutoDismiss = nil
 	p.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }
 
 // startPaneTransfer 供锁外调用方发起 GUI 文件传输。
@@ -151,9 +184,32 @@ func (v *workspaceView) startPaneTransfer(paneID, direction string) {
 	v.startPaneTransferLocked(paneID, direction)
 }
 
-// startPaneTransferLocked 由已持有 w.mu 的视图回调（如标题栏 MenuButton 与右键菜单）同步调用，
+// startPaneTransferLocked 由已持有 w.mu 的视图回调（如窗格右键菜单）同步调用，
 // 避免同锁重入死锁，并在弹出选择器前原子捕获目标窗格、Shell 实例及远端接入代次。
 func (v *workspaceView) startPaneTransferLocked(paneID, direction string) {
+	v.startPaneTransferWithPromptLocked(paneID, direction, "", "", "")
+}
+
+// handlePromptTransfer 响应用户在已接入远端交互式 Bash 提示符主动输入的 rz / sz 命令，
+// 经 v.update 切回 UI 线程持锁核验接入代次、同步更新提示消息并打开系统文件选择/保存框。
+func (v *workspaceView) handlePromptTransfer(paneID string, req shell.PromptTransferRequest) {
+	w := v.workspace
+	if w == nil || paneID == "" || req.RemoteToken == "" {
+		return
+	}
+	run := func() {
+		w.mu.Lock()
+		v.startPaneTransferWithPromptLocked(paneID, req.Direction, req.RemoteToken, req.RemoteCWD, req.RemoteArg)
+		w.mu.Unlock()
+	}
+	if v.update != nil {
+		v.update(run)
+	} else {
+		run()
+	}
+}
+
+func (v *workspaceView) startPaneTransferWithPromptLocked(paneID, direction, expectToken, promptCWD, promptArg string) {
 	w := v.workspace
 	if w == nil || paneID == "" {
 		return
@@ -168,11 +224,35 @@ func (v *workspaceView) startPaneTransferLocked(paneID, direction string) {
 			binding, idSnap, err = sh.CaptureTransferBinding()
 		}
 	}
+	if err == nil && expectToken != "" && binding.RemoteToken != expectToken {
+		err = fmt.Errorf("会话 %s 的远端接入代次已变化，已拒绝打开文件选择框", paneID)
+	}
 	if err != nil {
 		v.message = err.Error()
 		return
 	}
 
+	remoteCWD := ""
+	if strings.HasPrefix(promptCWD, "/") {
+		remoteCWD = promptCWD
+	} else if strings.HasPrefix(idSnap.CWD, "/") {
+		remoteCWD = idSnap.CWD
+	}
+
+	defaultSaveName := ""
+	presetDownloadRemote := ""
+	presetErr := ""
+	if direction == control.TransferDownload && promptArg != "" {
+		presetDownloadRemote = resolvePromptDownloadRemotePath(remoteCWD, promptArg)
+		defaultSaveName = promptDownloadDefaultName(promptArg)
+		if presetDownloadRemote != "" {
+			if vErr := control.ValidateRemotePath(presetDownloadRemote); vErr != nil {
+				presetErr = vErr.Error()
+			}
+		}
+	}
+
+	fromPrompt := expectToken != ""
 	pickUpload := v.dialogs.pickUploadFile
 	pickDownload := v.dialogs.pickDownloadFile
 	go func() {
@@ -190,16 +270,30 @@ func (v *workspaceView) startPaneTransferLocked(paneID, direction string) {
 				v.report(fmt.Errorf("当前环境未配置文件保存对话框"))
 				return
 			}
-			localPath, ok, pickErr = pickDownload("选择下载文件的本地保存位置", "")
+			localPath, ok, pickErr = pickDownload("选择下载文件的本地保存位置", defaultSaveName)
 		}
 		if pickErr != nil {
 			v.report(pickErr)
 			return
 		}
-		if !ok || strings.TrimSpace(localPath) == "" {
+		if !ok || localPath == "" {
 			return
 		}
-		defaultRemote := suggestRemotePath(direction, idSnap.CWD, localPath)
+		// 选择框返回后先核对原绑定代次与身份，若选择期间已重连或失活则直接中止且不挂载到新会话。
+		curBinding, curID, bindErr := binding.Session.CaptureTransferBinding()
+		if bindErr != nil || curBinding.RemoteToken != binding.RemoteToken ||
+			(binding.Hostname != "" && curID.Hostname != "" && !strings.EqualFold(binding.Hostname, curID.Hostname)) ||
+			(binding.User != "" && curID.User != "" && binding.User != curID.User) {
+			v.report(fmt.Errorf("目标会话 %s 的远端绑定已失效或变化，已取消本次传输", paneID))
+			return
+		}
+
+		var defaultRemote string
+		if direction == control.TransferDownload && fromPrompt {
+			defaultRemote = presetDownloadRemote
+		} else {
+			defaultRemote = suggestRemotePath(remoteCWD, localPath)
+		}
 		confirm := &paneTransferConfirm{
 			pane:            p,
 			sessionID:       paneID,
@@ -209,6 +303,7 @@ func (v *workspaceView) startPaneTransferLocked(paneID, direction string) {
 			overwrite:       false,
 			binding:         binding,
 			initialIdentity: idSnap,
+			errMessage:      presetErr,
 		}
 		apply := func() {
 			w.mu.Lock()
@@ -225,21 +320,54 @@ func (v *workspaceView) startPaneTransferLocked(paneID, direction string) {
 	}()
 }
 
-func suggestRemotePath(direction, remoteCWD, localPath string) string {
+// resolvePromptDownloadRemotePath 按远端工作目录拼接 sz 路径，支持常见 ./file，
+// 保留合法文件名（含结尾空格），不经 path.Join 静默折叠 .. 或剥离尾斜杠。
+func resolvePromptDownloadRemotePath(remoteCWD, arg string) string {
+	if arg == "" {
+		return ""
+	}
+	if strings.HasPrefix(arg, "/") {
+		return arg
+	}
+	rel := arg
+	for strings.HasPrefix(rel, "./") {
+		rel = rel[2:]
+	}
+	if rel == "" || rel == "." {
+		return ""
+	}
+	if !strings.HasPrefix(remoteCWD, "/") {
+		return ""
+	}
+	return strings.TrimRight(remoteCWD, "/") + "/" + rel
+}
+
+func promptDownloadDefaultName(arg string) string {
+	if arg == "" || strings.HasSuffix(arg, "/") {
+		return ""
+	}
+	rel := arg
+	for strings.HasPrefix(rel, "./") {
+		rel = rel[2:]
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "." || seg == ".." {
+			return ""
+		}
+	}
+	base := path.Base(rel)
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+func suggestRemotePath(remoteCWD, localPath string) string {
 	base := filepath.Base(localPath)
-	if direction == control.TransferUpload {
-		if strings.HasPrefix(remoteCWD, "/") && base != "" && base != "." && base != "/" {
-			return path.Join(remoteCWD, base)
-		}
-		return "/" + base
+	if !strings.HasPrefix(remoteCWD, "/") || base == "" || base == "." || base == "/" {
+		return ""
 	}
-	if strings.HasPrefix(remoteCWD, "/") {
-		if strings.HasSuffix(remoteCWD, "/") {
-			return remoteCWD + base
-		}
-		return remoteCWD + "/" + base
-	}
-	return "/" + base
+	return strings.TrimRight(remoteCWD, "/") + "/" + base
 }
 
 func (p *paneTransferProgress) isDoneOrDismissed() bool {
@@ -252,7 +380,7 @@ func (v *workspaceView) submitPaneTransfer(confirm *paneTransferConfirm) {
 	if confirm == nil || confirm.closed {
 		return
 	}
-	remotePath := strings.TrimSpace(confirm.remotePath)
+	remotePath := confirm.remotePath
 	if err := control.ValidateRemotePath(remotePath); err != nil {
 		confirm.errMessage = err.Error()
 		return

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,40 +20,41 @@ import (
 )
 
 type remoteSession struct {
-	token           string
-	marker          []byte
-	bootstrap       string
-	input           []byte
-	attachDone      chan error
-	attaching       bool
-	installed       bool
-	ready           bool
-	pending         int
-	dirty           bool
-	line            []byte
-	lineEdited      bool
-	pasting         bool
-	pasteMark       []byte
-	exit            bool
-	orphan          *request
-	prompt          string
-	idleOutput      []byte
-	group           int
-	activity        attachState
-	auto            []byte
-	autoCtx         context.Context
-	autoCancel      context.CancelCauseFunc
-	autoFailure     error
-	injected        bool
-	injecting       bool
-	resetWrite      bool
-	echo            []byte
-	echoDone        bool
-	recovery        bool
-	previous        *remoteSession
-	title           *TitleContext
-	identity        hostidentity.Identity
-	pendingIdentity *hostidentity.Identity
+	token                 string
+	marker                []byte
+	bootstrap             string
+	input                 []byte
+	attachDone            chan error
+	attaching             bool
+	installed             bool
+	ready                 bool
+	pending               int
+	dirty                 bool
+	line                  []byte
+	lineEdited            bool
+	pasting               bool
+	pasteMark             []byte
+	exit                  bool
+	orphan                *request
+	prompt                string
+	idleOutput            []byte
+	group                 int
+	activity              attachState
+	auto                  []byte
+	autoCtx               context.Context
+	autoCancel            context.CancelCauseFunc
+	autoFailure           error
+	injected              bool
+	injecting             bool
+	resetWrite            bool
+	echo                  []byte
+	echoDone              bool
+	recovery              bool
+	previous              *remoteSession
+	title                 *TitleContext
+	identity              hostidentity.Identity
+	pendingIdentity       *hostidentity.Identity
+	pendingPromptTransfer *PromptTransferRequest
 }
 
 // Attach 等待用户在远端 Bash 中手动执行接入命令；它不会写入终端。
@@ -128,7 +130,7 @@ func (s *Session) attach(ctx context.Context, shellName string, show func(string
 			seen[old.token] = true
 		}
 	}
-	r.bootstrap = remoteBootstrap(r.token, tokens...)
+	r.bootstrap = remoteBootstrap(r.token, s.onPromptTransfer != nil, tokens...)
 	s.attachActivity.busy++
 	r.activity.busy = s.attachActivity.busy
 	s.remote = r
@@ -310,7 +312,7 @@ func remoteQuote(text string) string {
 	return "'" + strings.ReplaceAll(text, "'", "'\\''") + "'"
 }
 
-func remoteBootstrap(token string, oldTokens ...string) string {
+func remoteBootstrap(token string, enablePromptTransfer bool, oldTokens ...string) string {
 	mark := "\\036WT:" + token + ":"
 	prompt := "__wt_prompt_" + token
 	emit := "__wt_emit_" + token
@@ -330,6 +332,30 @@ func remoteBootstrap(token string, oldTokens ...string) string {
 	exitPID := "__wt_exit_pid_" + token
 	exitCode := "__wt_exit_code_" + token
 	exitStatus := "__wt_exit_status_" + token
+	promptTransferSnippet := ""
+	if enablePromptTransfer {
+		ztr := "__wt_ztr_" + token
+		promptTransferSnippet = strings.NewReplacer(
+			"{{ZTR}}", ztr,
+			"{{MARK}}", mark,
+			"{{EXIT_PID}}", exitPID,
+			"{{DATA}}", data,
+		).Replace(strings.Join([]string{
+			`{{ZTR}}(){ local m="$1"; shift;`,
+			`if [[ $- != *i* || $$ != "${{{EXIT_PID}}}" || ${BASH_SUBSHELL:-0} != "${{{EXIT_PID}}_sub}" || ! -t 0 || ! -t 1 || -n "${{{DATA}}+x}" || ${#FUNCNAME[@]} -ne 2 ]]; then command "$m" "$@"; return $?; fi;`,
+			`local arg="" cwd="${PWD-}" bc ba;`,
+			`if [[ "$m" == "rz" ]]; then if (( $# > 0 )); then command rz "$@"; return $?; fi;`,
+			`else if (( $# == 2 )) && [[ "$1" == "--" ]]; then arg="$2";`,
+			`elif (( $# == 1 )); then if [[ "$1" == -* ]]; then command sz "$@"; return $?; fi; arg="$1";`,
+			`elif (( $# > 1 )); then builtin printf 'whos-typing 仅支持单文件下载，请使用 sz 文件路径\n' >&2; return 2; fi; fi;`,
+			`bc=$(builtin printf '%s' "$cwd" | command base64 2>/dev/null | command tr -d '\r\n' 2>/dev/null);`,
+			`ba=$(builtin printf '%s' "$arg" | command base64 2>/dev/null | command tr -d '\r\n' 2>/dev/null);`,
+			`if [[ -n "$arg" && -z "$ba" ]]; then builtin printf 'whos-typing 无法编码文件路径（缺少 base64）\n' >&2; return 1; fi;`,
+			`builtin printf '{{MARK}}Z:%s:%s:%s\037' "$m" "$bc" "$ba"; };`,
+			`if ! builtin alias rz >/dev/null 2>&1 && ! builtin declare -F rz >/dev/null 2>&1; then eval 'rz(){ {{ZTR}} rz "$@"; }'; fi;`,
+			`if ! builtin alias sz >/dev/null 2>&1 && ! builtin declare -F sz >/dev/null 2>&1; then eval 'sz(){ {{ZTR}} sz "$@"; }'; fi;`,
+		}, " "))
+	}
 	script := strings.Join([]string{
 		`if [ -z "${BASH_VERSION-}" ] || [[ $- != *i* ]] || ! shopt -q promptvars; then builtin printf '{{MARK}}F\037';`,
 		`else {{CHECK}}=0; for {{VARIABLE}} in PS1 PROMPT_COMMAND; do`,
@@ -352,6 +378,7 @@ func remoteBootstrap(token string, oldTokens ...string) string {
 		`{{BEGIN}}(){ {{PREVIOUS}}=$?; builtin printf '{{MARK}}S\037'; return "${{{PREVIOUS}}}"; };`,
 		`{{RESTORE}}(){ return "${1-${{{PREVIOUS}}}}"; };`,
 		`{{END}}(){ local s=$1; unset {{DATA}} {{PREVIOUS}}; builtin printf '{{MARK}}E:%s\037' "$s"; return "$s"; };`,
+		`{{PROMPT_TRANSFER}}`,
 		`{{ATTR}}=$(declare -p PROMPT_COMMAND 2>/dev/null || :); {{ATTR}}="${{{ATTR}}#declare -}"; {{ATTR}}="${{{ATTR}}%% *}";`,
 		`case "${{{ATTR}}}" in *a*) if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then PROMPT_COMMAND+=({{PROMPT}});`,
 		`else PROMPT_COMMAND[0]="${PROMPT_COMMAND[0]}"$'\n'{{PROMPT}}; fi ;;`,
@@ -360,7 +387,7 @@ func remoteBootstrap(token string, oldTokens ...string) string {
 	}, " ")
 	script = strings.NewReplacer(
 		"{{CLEANUP}}", remoteCleanup(oldTokens), "{{META}}", bashTitlePrompt(mark+"M", `"${`+ips+`-}"`),
-		"{{REFRESH}}", refresh, "{{IPS}}", ips,
+		"{{REFRESH}}", refresh, "{{IPS}}", ips, "{{PROMPT_TRANSFER}}", promptTransferSnippet,
 		"{{MARK}}", mark, "{{PROMPT}}", prompt, "{{EMIT}}", emit,
 		"{{GEN}}", generation, "{{BEGIN}}", begin, "{{RESTORE}}", restore,
 		"{{END}}", end, "{{PREVIOUS}}", previous, "{{DATA}}", data,
@@ -472,14 +499,17 @@ func (r *remoteSession) trackInputByte(s *Session, b byte) {
 	case '\r', '\n':
 		r.submit(s)
 	case 3:
+		r.pendingPromptTransfer = nil
 		r.pending++
 		r.dirty = s.keys > s.submitted
 		r.lineEdited = true
 	case 4:
+		r.pendingPromptTransfer = nil
 		r.clearIdentity()
 		r.exit = !r.dirty && r.pending == 0
 		r.pending++
 	default:
+		r.pendingPromptTransfer = nil
 		r.dirty = true
 		if b >= 32 && b <= 126 {
 			r.line = append(r.line, b)
@@ -531,6 +561,15 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 	case strings.HasPrefix(mark, "M:"):
 		remote.observeIdentity(s.active, mark)
 		return true
+	case strings.HasPrefix(mark, "Z:"):
+		// 仅接受已接入且处于用户交互提交后的本次 token 提示符传输标记，暂存待 P:<gen> 就绪后再触发。
+		if remote.attaching || s.onPromptTransfer == nil || s.active != nil || s.transfer != nil || remote.pending == 0 || s.owner == ControlHumanTakeover {
+			return true
+		}
+		if req, ok := parsePromptTransferMark(remote.token, mark); ok {
+			remote.pendingPromptTransfer = &req
+		}
+		return true
 	case strings.HasPrefix(mark, "X:"):
 		parts := strings.Split(mark, ":")
 		if len(parts) != 3 {
@@ -541,6 +580,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		if err != nil || pid <= 0 || statusErr != nil || status < 0 || status > 255 {
 			return false
 		}
+		remote.pendingPromptTransfer = nil
 		remote.ready = false
 		remote.clearIdentity()
 		if s.transfer != nil && s.transfer.remote == remote {
@@ -577,6 +617,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		}
 		return true
 	case mark == "F":
+		remote.pendingPromptTransfer = nil
 		if remote.attaching {
 			s.flushAttachEcho(remote)
 			s.failAttach(remote, attachError(control.AttachUnknown, "目标不是可交互的 Bash，或 promptvars 已关闭，或 PS1、PROMPT_COMMAND 不可修改", "请回到支持 promptvars 且允许修改 PS1 和 PROMPT_COMMAND 的交互式 Bash"))
@@ -659,10 +700,27 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 				remote.exit = false
 			}
 		}
+		var promptReq *PromptTransferRequest
+		var promptFn func(PromptTransferRequest)
+		if remote.pendingPromptTransfer != nil {
+			req := remote.pendingPromptTransfer
+			remote.pendingPromptTransfer = nil
+			if s.onPromptTransfer != nil && remote.ready && !remote.dirty && remote.pending == 0 && len(remote.idleOutput) == 0 &&
+				s.active == nil && s.queued == nil && s.transfer == nil && s.paste == nil && s.owner != ControlHumanTakeover {
+				if req.RemoteCWD == "" && remote.identity.CWD != "" {
+					req.RemoteCWD = remote.identity.CWD
+				}
+				promptReq = req
+				promptFn = s.onPromptTransfer
+			}
+		}
 		if !remote.ready {
 			remote.clearIdentity()
 		}
 		s.armIdle()
+		if promptReq != nil && promptFn != nil {
+			go promptFn(*promptReq)
+		}
 		return true
 	case mark == "S":
 		if r := s.active; r != nil && r.remoteBinding == remote {
@@ -716,6 +774,7 @@ func (s *Session) failAttach(remote *remoteSession, err error) {
 // remoteDisconnected 在本地 Shell 提示符出现时结束远端状态。
 func (s *Session) remoteDisconnected() {
 	remote := s.remote
+	remote.pendingPromptTransfer = nil
 	remote.clearIdentity()
 	if s.transfer != nil && s.transfer.remote == remote {
 		s.abortTransferLocked("远端连接已断开", false)
@@ -757,4 +816,42 @@ func (s *Session) remoteDisconnected() {
 		s.dirty = true
 		s.ready = false
 	}
+}
+
+func parsePromptTransferMark(token, mark string) (PromptTransferRequest, bool) {
+	parts := strings.Split(mark, ":")
+	if len(parts) != 4 || parts[0] != "Z" {
+		return PromptTransferRequest{}, false
+	}
+	var dir string
+	switch parts[1] {
+	case "rz":
+		dir = control.TransferUpload
+	case "sz":
+		dir = control.TransferDownload
+	default:
+		return PromptTransferRequest{}, false
+	}
+	cwdBytes, err := base64.StdEncoding.DecodeString(parts[2])
+	if err != nil {
+		return PromptTransferRequest{}, false
+	}
+	argBytes, err := base64.StdEncoding.DecodeString(parts[3])
+	if err != nil {
+		return PromptTransferRequest{}, false
+	}
+	cwd, arg := string(cwdBytes), string(argBytes)
+	for _, s := range []string{cwd, arg} {
+		for i := 0; i < len(s); i++ {
+			if s[i] == 0 || s[i] < 0x20 || s[i] == 0x7f {
+				return PromptTransferRequest{}, false
+			}
+		}
+	}
+	return PromptTransferRequest{
+		Direction:   dir,
+		RemoteToken: token,
+		RemoteCWD:   cwd,
+		RemoteArg:   arg,
+	}, true
 }

@@ -114,14 +114,14 @@ func (s *Session) parse(flush bool) {
 		}
 		payload := s.readBuf[len(selected.prefix):]
 		end := bytes.IndexByte(payload, 0x1f)
-		if bytes.HasPrefix(payload, []byte("M:")) {
+		if bytes.HasPrefix(payload, []byte("M:")) || bytes.HasPrefix(payload, []byte("Z:")) {
 			if pos := nextMarker(payload, markers); pos >= 0 && (end < 0 || pos < end) {
 				s.readBuf = payload[pos:]
 				continue
 			}
 		}
 		if end < 0 {
-			if bytes.HasPrefix(payload, []byte("M:")) {
+			if bytes.HasPrefix(payload, []byte("M:")) || bytes.HasPrefix(payload, []byte("Z:")) {
 				if !flush && len(payload) <= maxTitleMarker {
 					return
 				}
