@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"whos-typing/internal/control"
 	"whos-typing/internal/hostidentity"
 )
 
@@ -16,7 +17,8 @@ type options struct {
 	action, session, command, commandID, direction, shell, tab, title string
 	timeout                                                           time.Duration
 	waitStable                                                        *time.Duration
-	json, focus, auto, async                                          bool
+	json, focus, auto, async, overwrite                               bool
+	transfer                                                          control.TransferRequest
 }
 
 // parseArgs 只解析顶层选项，不拆分用户提供的命令字符串。
@@ -89,6 +91,18 @@ func parseArgs(args []string) (options, error) {
 	if o.action != "" {
 		if o.commandID == "" || sessionSet || separator || len(args) != 0 || (timeoutSet && o.action != "command.wait") {
 			return o, errors.New(usage)
+		}
+		return o, nil
+	}
+	if !separator && len(args) > 0 && args[0] == "file" {
+		if o.async {
+			return o, errors.New("--async 不适用于文件传输")
+		}
+		if timeoutSet {
+			return o, errors.New("--timeout 不适用于文件传输")
+		}
+		if err := parseFileArgs(&o, args[1:], sessionSet); err != nil {
+			return o, err
 		}
 		return o, nil
 	}

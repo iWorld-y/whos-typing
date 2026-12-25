@@ -65,6 +65,7 @@ type clientConn struct {
 	commandTracking   bool
 	attachDiagnostics bool
 	hostIdentity      bool
+	zmodemTransfer    bool
 }
 
 func connectWorkspace(path string) (*clientConn, error) {
@@ -88,6 +89,7 @@ func connectWorkspace(path string) (*clientConn, error) {
 	c.commandTracking = reply.CommandTracking
 	c.attachDiagnostics = reply.AttachDiagnostics
 	c.hostIdentity = reply.HostIdentity
+	c.zmodemTransfer = reply.ZmodemTransfer
 	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
