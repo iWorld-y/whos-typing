@@ -14,6 +14,7 @@ type workspaceView struct {
 	message      string
 	ratios       map[string]*float32
 	openSettings func()
+	dialogs      fileDialogHooks
 }
 
 func (v *workspaceView) report(err error) {
@@ -121,6 +122,12 @@ func (v *workspaceView) selectTab(index int) {
 func (v *workspaceView) tabMenu(e ui.Element, w *workspace, tab *workspaceTab) {
 	tabID, paneID := tab.id, tab.last
 	e.ContextMenu(func(m *ui.Menu) {
+		if v.dialogs.pickUploadFile != nil && m.Item("上传文件…").Chosen() {
+			v.startPaneTransferLocked(paneID, "upload")
+		}
+		if v.dialogs.pickDownloadDir != nil && m.Item("下载文件…").Chosen() {
+			v.startPaneTransferLocked(paneID, "download")
+		}
 		if m.Item("关闭当前窗格").Chosen() {
 			go w.remove(paneID, nil)
 		}
@@ -206,6 +213,7 @@ func (v *workspaceView) node(c *ui.Context, n *layoutNode, request string, actua
 				if p.paste != nil && v.workspace.currentLocked() == p.id {
 					p.paste.view(c, p.id, p.tabID)
 				}
+				v.viewPaneTransfer(c, p)
 			})
 		})
 		return

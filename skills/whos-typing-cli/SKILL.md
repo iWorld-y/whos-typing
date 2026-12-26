@@ -102,6 +102,44 @@ whos-typing-cli --session "$SESSION_ID" attach --remote --shell bash --auto
 
 发送远端命令前确认 GUI 仍处于预期目标：SSH 静默断线时，程序不能完全识别当前前台程序。若状态未知，请用户确认 GUI 中的目标和空提示符；必要时由用户按回车或重新接入，再继续。
 
+## ZMODEM 单文件传输
+
+如果用户只想在普通终端里手动收发，登录目标机器后可直接键入 `rz` 选择上传文件，或键入 `sz 文件` 选择接收文件夹。下载保留原文件名，遇到同名文件需确认覆盖。此方式无需接入 Bash，要求链路允许 ZMODEM 透传。上传只能确认协议发送完成，无法独立确认远端路径、落盘状态或远端 SHA-256。
+
+免接入收发由用户在 GUI 发起。Agent 不用命令执行或粘贴模拟按键来触发弹窗。用户要求 Agent 代为传输时，仍须确认目标会话已接入，按下列 CLI 流程办理。
+
+对已接入的交互式远端 Bash（`remote_attach`），可用 `file upload`、`file download` 和 `file copy` 传输单个普通文件。三种方向均复用已有会话经 ZMODEM 传输，不新建 SSH 连接，也不借用对象存储或第三台主机。
+
+```sh
+whos-typing-cli --session "$SESSION_ID" --expect-host app-01 file upload ./artifact.tar.gz /srv/artifact.tar.gz
+whos-typing-cli --session "$SESSION_ID" --expect-host app-01 file download /srv/artifact.tar.gz ./artifact.tar.gz
+whos-typing-cli file copy --from "$SRC_ID" /srv/artifact.tar.gz --to "$DST_ID" /srv/artifact.tar.gz --expect-from-host app-01 --expect-to-host app-02 --json
+```
+
+### 方向、工具、权限与中转路径
+
+| 方向 | 中转路径 | 依赖工具 | 权限要求 |
+| --- | --- | --- | --- |
+| `file upload` | 本机 `sz` -> 远端 `rz` | 本机 `sz`/`lsz`；远端 `rz`/`lrz`、SHA-256 工具、`python3` 或 GNU `ln -T`/`mv -T` | 本机源文件可读；远端目标父目录可进入可写、可建 `0700` 临时子目录并原子发布 |
+| `file download` | 远端 `sz` -> 本机 `rz` | 远端 `sz`/`lsz`、SHA-256 工具；本机 `rz`/`lrz` | 远端源文件可读；本机目标父目录可写、可建 `0700` 临时子目录并原子发布 |
+| `file copy` | 源会话 `sz` -> 本机内存 -> 目标会话 `rz`（本机不落盘） | 源端 `sz`/`lsz` 与校验工具；目标端 `rz`/`lrz`、校验工具及原子发布原语 | 源端文件可读；目标父目录可进入可写；无需两台远端互通或互相登录 |
+
+### 关键限制与安全规则
+
+- 所有远端端点必须绑定到已接入的 `remote_attach` 完整会话 ID，且远端路径必须为绝对文件路径（禁止相对路径、`..`、末尾 `/` 或控制字符）。
+- 仅支持单个普通文件（含空文件）；拒绝目录、特殊文件、符号链接及同一主机上的同文件误写。不做目录递归、断点续传、自动安装工具或自动提权。
+- 工具大小边界受 32 位偏移限制：含 `lrzsz 0.12.x` 或版本未知时上限为 2 GiB - 1，双端 `0.13.x` 为 4 GiB - 1。
+- 目标已存在时默认拒绝；显式传 `--overwrite` 也只在传输完成、源未变化且独立回读长度与 SHA-256 一致后才原子替换。
+- 协议版本 2 通过 `hello.zmodem_transfer` 协商能力；旧窗口会在发送任何数据前被拒绝。进度写标准错误，`--json` 标准输出仅输出单个结果对象；仅确认发布且清理完成（或无需清理）时退出码为 0。
+- 传输期间独占相关会话，不混入普通按键、粘贴或命令；用户人工接管会立即中止单端或双端转发，不向被接管端补发取消字节、Ctrl+C 或清理命令。
+
+### 未知结果与清理异常核对
+
+- `publish_status` 为 `not_published`：未执行发布或校验/冲突已拦截，原目标文件未被修改。
+- `publish_status` 为 `unknown`：发布命令已发出但丢失回执。不要自动重传，也不要删除目标文件；请在目标会话确认就绪后人工执行 `ls -la -- <目标路径>` 与 `sha256sum -- <目标路径>`（macOS 用 `shasum -a 256`）与返回结果中的 `source_sha256` 和 `file_bytes` 核对。
+- `cleanup_status` 为 `failed` 或 `unknown`：已发布的结果仍然有效；仅按结果中 `cleanup.endpoint`、`cleanup.temp_path` 和 `cleanup.request_id` 核查本次残留的单个临时目录，禁止通配删除。
+- 异常中断后若目标会话提示符未恢复就绪，请先在 GUI 点击「接管」核对前台程序，回到 Bash 空提示符后使用「恢复远端接入」。
+
 ## 状态诊断与失效恢复
 
 使用 `whos-typing-cli --session "$SESSION_ID" session status --json` 查询控制方、远端接入状态、未知结果和建议动作。查询只读，不获取控制权。普通 `session status` 仍只输出 `agent`、`human` 或 `human_takeover`。旧窗口未提供诊断时会返回 `diagnostics_available: false`，不要将缺失字段理解为已就绪。

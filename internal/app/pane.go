@@ -62,6 +62,18 @@ func makePane(dir string, win *mygo.Window, confirmation *attachConfirmation, wo
 	}
 	sh.SetTitleHandler(func() { win.Update(func() {}) })
 	sh.SetSender(term.Send)
+	if workspace != nil && workspace.onPromptTransfer != nil {
+		handler := workspace.onPromptTransfer
+		sh.SetPromptTransferHandler(func(req shell.PromptTransferRequest) {
+			handler(id, req)
+		})
+	}
+	if workspace != nil && workspace.onDirectTransfer != nil {
+		handler := workspace.onDirectTransfer
+		sh.SetDirectTransferHandler(func(offer shell.DirectTransferOffer) {
+			handler(id, offer)
+		})
+	}
 	sh.SetControlHandler(func(owner shell.ControlOwner) {
 		win.Update(func() {
 			workspace.mu.Lock()

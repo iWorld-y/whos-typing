@@ -20,21 +20,22 @@ import (
 )
 
 type request struct {
-	ExpectHost string `json:"expect_host,omitempty"`
-	CommandID  string `json:"command_id,omitempty"`
-	Command    string `json:"command"`
-	Text       string `json:"text,omitempty"`
-	Action     string `json:"action,omitempty"`
-	Shell      string `json:"shell,omitempty"`
-	Timeout    int64  `json:"timeout,omitempty"`
-	WaitStable int64  `json:"wait_stable,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	TabID      string `json:"tab_id,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Direction  string `json:"direction,omitempty"`
-	Focus      bool   `json:"focus,omitempty"`
-	Target     string `json:"target,omitempty"`
-	Config     string `json:"config,omitempty"`
+	ExpectHost string           `json:"expect_host,omitempty"`
+	CommandID  string           `json:"command_id,omitempty"`
+	Command    string           `json:"command"`
+	Text       string           `json:"text,omitempty"`
+	Action     string           `json:"action,omitempty"`
+	Shell      string           `json:"shell,omitempty"`
+	Timeout    int64            `json:"timeout,omitempty"`
+	WaitStable int64            `json:"wait_stable,omitempty"`
+	SessionID  string           `json:"session_id,omitempty"`
+	TabID      string           `json:"tab_id,omitempty"`
+	Title      string           `json:"title,omitempty"`
+	Direction  string           `json:"direction,omitempty"`
+	Focus      bool             `json:"focus,omitempty"`
+	Target     string           `json:"target,omitempty"`
+	Config     string           `json:"config,omitempty"`
+	Transfer   *TransferRequest `json:"transfer,omitempty"`
 }
 
 type response struct {
@@ -55,9 +56,12 @@ type response struct {
 	MultiSession      bool              `json:"multi_session,omitempty"`
 	SessionPaste      bool              `json:"session_paste,omitempty"`
 	ManagedSSH        bool              `json:"managed_ssh,omitempty"`
+	ZmodemTransfer    bool              `json:"zmodem_transfer,omitempty"`
 	List              *SessionList      `json:"list,omitempty"`
 	Current           *CurrentSession   `json:"current,omitempty"`
 	Created           *CreatedSession   `json:"created,omitempty"`
+	TransferEvent     *TransferEvent    `json:"transfer_event,omitempty"`
+	TransferResult    *TransferResult   `json:"transfer_result,omitempty"`
 }
 
 // Result 包含终端原始输出、退出码及无法完成时的错误。
@@ -233,6 +237,8 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 	pasteCapability, _ := executor.(pasteWorkspace)
 	managedCapability, _ := executor.(managedWorkspace)
 	attachCapability, _ := executor.(attachDiagnosticsWorkspace)
+	transferCapability, _ := executor.(transferWorkspace)
+	zmodemTransfer := transferCapability != nil && transferCapability.SupportsZmodemTransfer()
 	identityCapability, _ := executor.(interface{ SupportsHostIdentity() bool })
 	hostIdentity := identityCapability != nil && identityCapability.SupportsHostIdentity()
 	boundID := req.SessionID
@@ -242,7 +248,7 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 			_ = json.NewEncoder(conn).Encode(response{Error: "窗口不支持多会话"})
 			return
 		}
-		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, HostIdentity: hostIdentity, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil, AttachDiagnostics: attachCapability != nil && attachCapability.SupportsAttachDiagnostics()}); err != nil {
+		if err := json.NewEncoder(conn).Encode(response{Version: protocolVersion, MultiSession: true, CommandTracking: true, HostIdentity: hostIdentity, SessionPaste: pasteCapability != nil && pasteCapability.SupportsSessionPaste(), ManagedSSH: managedCapability != nil, AttachDiagnostics: attachCapability != nil && attachCapability.SupportsAttachDiagnostics(), ZmodemTransfer: zmodemTransfer}); err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -255,6 +261,20 @@ func (s *Server) handle(conn *net.UnixConn, executor Executor) {
 		}
 	} else if req.SessionID != "" {
 		_ = json.NewEncoder(conn).Encode(response{Error: "请先确认多会话协议"})
+		return
+	}
+	if req.Action == "file.transfer" {
+		if !negotiated || !zmodemTransfer {
+			_ = json.NewEncoder(conn).Encode(response{Error: "当前窗口不支持 ZMODEM 文件传输，请升级 Who's Typing 窗口"})
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			_, _ = io.Copy(io.Discard, r)
+			cancel()
+		}()
+		handleTransfer(ctx, conn, transferCapability, req.Transfer)
 		return
 	}
 	if req.Action == "session.paste" && (!negotiated || req.SessionID == "" || pasteCapability == nil || !pasteCapability.SupportsSessionPaste()) {

@@ -48,6 +48,13 @@ func (s *Session) OnKey(mods ui.Modifiers, key ui.Key) bool {
 	if mods&ui.Super == 0 {
 		s.invalidatePaste(errPasteChanged)
 	}
+	if s.direct != nil || (s.transfer != nil && s.owner != ControlHumanTakeover) {
+		if mods&ui.Super != 0 {
+			return false
+		}
+		s.transferInputBlocked = true
+		return true
+	}
 	if s.blocksHumanInput() {
 		if mods&ui.Ctrl != 0 && key == ui.KeyC {
 			return false
@@ -80,6 +87,10 @@ func (s *Session) OnPaste() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.invalidatePaste(errPasteChanged)
+	if s.direct != nil || (s.transfer != nil && s.owner != ControlHumanTakeover) {
+		s.transferInputBlocked = true
+		return true
+	}
 	if s.blocksHumanInput() {
 		s.inputBlocked = true
 		return true
@@ -133,6 +144,9 @@ func (s *Session) startCommandLocked(command string, tracking *control.Command, 
 			return nil, errors.New("远端命令不能包含 NUL 字节")
 		}
 	}
+	if s.transfer != nil || s.direct != nil {
+		return nil, errors.New("终端正在进行文件传输，请等待传输完成或取消")
+	}
 	if s.send == nil || !ready || s.queued != nil || s.active != nil || s.paste != nil {
 		unknown := remote && (s.remote.orphan != nil || len(s.unconfirmed) != 0)
 		if unknown {
@@ -174,6 +188,7 @@ func (s *Session) startCommandLocked(command string, tracking *control.Command, 
 		_ = output.Close()
 		_ = os.Remove(output.Name())
 	}
+	s.clearDirectArmedLocked()
 	s.queued = r
 	s.attachActivity.busy++
 	s.stopIdle()
@@ -300,10 +315,10 @@ func (s *Session) Write(p []byte) (int, error) {
 		if r == nil || !r.remote || !bytes.Equal(p, r.inject) {
 			return len(p), nil
 		}
-		if !s.identityForeground(r) {
+		if !s.identityForeground(r) || (r.transfer != nil && (s.checkTransferBoundLocked(r.transfer) != nil || (r.transferCtx != nil && r.transferCtx.Err() != nil))) {
 			s.active = nil
 			s.state(false)
-			s.finish(r, 1, errors.New("远端主机校验后目标已变化，命令未发送"))
+			s.finish(r, 1, errors.New("远端主机校验后目标已变化或传输已取消，命令未发送"))
 			return len(p), nil
 		}
 		line := p[len("\x00WT-INJECT:"+s.token+":"+filepath.Base(r.output.Name())+":"):]
@@ -311,11 +326,15 @@ func (s *Session) Write(p []byte) (int, error) {
 		_, err := s.writeAgentPTY(r, line)
 		if err != nil && s.active == r {
 			s.active = nil
-			r.remoteBinding.ready = false
-			r.remoteBinding.orphan = r
-			s.markUnknown(r)
 			s.state(false)
-			s.finish(r, 1, fmt.Errorf("发送远端命令失败，结果未知: %w", err))
+			if r.transfer != nil && !r.sent && !r.writeStarted {
+				s.finish(r, 1, err)
+			} else {
+				r.remoteBinding.ready = false
+				r.remoteBinding.orphan = r
+				s.markUnknown(r)
+				s.finish(r, 1, fmt.Errorf("发送远端命令失败，结果未知: %w", err))
+			}
 		}
 		return len(p), nil
 	}
@@ -329,9 +348,9 @@ func (s *Session) Write(p []byte) (int, error) {
 		if r.remote {
 			ready = s.remote == r.remoteBinding && s.remote != nil && !s.remote.attaching && s.remote.ready && len(s.remote.idleOutput) == 0 && !s.remote.dirty && s.remote.pending == 0 && s.remote.orphan == nil && s.identityForeground(r)
 		}
-		if s.closed || !ready || s.active != nil {
+		if s.closed || !ready || s.active != nil || (r.transfer != nil && (s.checkTransferBoundLocked(r.transfer) != nil || (r.transferCtx != nil && r.transferCtx.Err() != nil))) {
 			s.restoreQueuedControl(r)
-			s.finish(r, 1, errors.New("终端有人工输入或命令正在执行"))
+			s.finish(r, 1, errors.New("终端有人工输入、命令正在执行或传输已取消"))
 			return len(p), nil
 		}
 		s.active = r
@@ -373,6 +392,10 @@ func (s *Session) Write(p []byte) (int, error) {
 	if s.closed {
 		return 0, os.ErrClosed
 	}
+	if s.direct != nil || (s.transfer != nil && s.owner != ControlHumanTakeover) {
+		s.transferInputBlocked = true
+		return len(p), nil
+	}
 	if terminalReply.Match(p) || bytes.Equal(p, []byte("\x1b[I")) || bytes.Equal(p, []byte("\x1b[O")) {
 		return s.writePTY(p)
 	}
@@ -394,6 +417,7 @@ func (s *Session) Write(p []byte) (int, error) {
 	s.noteAttachInput()
 	s.attachHumanWrites++
 	defer func() { s.attachHumanWrites-- }()
+	s.trackDirectIntentLocked(p)
 	if s.humanForegroundInput() {
 		s.trackForegroundEdit(p)
 		if r := s.remote; r != nil && r.attaching && len(r.input) <= len(r.bootstrap)+1024 {
@@ -425,8 +449,50 @@ func (s *Session) writePTY(p []byte) (int, error) {
 	return n, err
 }
 
-// writeAgentPTY 允许接管或取消唤醒阻塞的 Agent 写入。
+// writeAgentPTY 允许接管或取消唤醒阻塞的 Agent 写入；传输命令在获取写锁后做最终绑定/取消/接管复核。
 func (s *Session) writeAgentPTY(r *request, p []byte) (int, error) {
+	if r.transfer != nil {
+		t := r.transfer
+		s.mu.Unlock()
+		s.writeMu.Lock()
+		s.mu.Lock()
+		if err := s.checkTransferBoundLocked(t); err != nil {
+			s.writeMu.Unlock()
+			return 0, err
+		}
+		if r.transferCtx != nil {
+			if err := r.transferCtx.Err(); err != nil {
+				s.writeMu.Unlock()
+				return 0, err
+			}
+		}
+		if r.abandoned {
+			s.writeMu.Unlock()
+			return 0, errors.New("传输命令排队期间已取消，未发送")
+		}
+		r.injecting = true
+		r.writeStarted = true
+		s.mu.Unlock()
+
+		n, err := s.pty.Write(p)
+
+		s.mu.Lock()
+		r.injecting = false
+		if r.resetWriteDeadline {
+			_ = s.pty.SetWriteDeadline(time.Time{})
+			r.resetWriteDeadline = false
+		}
+		if n > 0 {
+			r.sent = true
+		} else if err != nil && !r.sent {
+			r.writeStarted = false
+		}
+		s.writeMu.Unlock()
+		if err == nil && n != len(p) {
+			err = io.ErrShortWrite
+		}
+		return n, err
+	}
 	r.sent = true
 	r.injecting = true
 	s.mu.Unlock()

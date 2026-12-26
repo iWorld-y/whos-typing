@@ -18,6 +18,14 @@ import (
 func (s *Session) Read(p []byte) (int, error) {
 	for {
 		s.mu.Lock()
+		if len(s.directReinject) != 0 {
+			reinject := s.directReinject
+			s.directReinject = nil
+			s.mu.Unlock()
+			s.readBuf = append(s.readBuf, reinject...)
+			s.parse(false)
+			continue
+		}
 		if len(s.parsed) != 0 {
 			n := copy(p, s.parsed)
 			s.parsed = s.parsed[n:]
@@ -40,10 +48,21 @@ func (s *Session) Read(p []byte) (int, error) {
 			s.notePasteOutput()
 			s.noteAttachOutput()
 			s.mu.Unlock()
-			s.readBuf = append(s.readBuf, buf[:n]...)
-			s.parse(false)
+			s.feedOutput(buf[:n])
 		}
 		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				s.mu.Lock()
+				woke := s.readWake
+				if woke {
+					s.readWake = false
+					_ = s.pty.SetReadDeadline(time.Time{})
+				}
+				s.mu.Unlock()
+				if woke {
+					continue
+				}
+			}
 			s.parse(true)
 			s.onEnd()
 			s.mu.Lock()
@@ -115,14 +134,14 @@ func (s *Session) parse(flush bool) {
 		}
 		payload := s.readBuf[len(selected.prefix):]
 		end := bytes.IndexByte(payload, 0x1f)
-		if bytes.HasPrefix(payload, []byte("M:")) {
+		if bytes.HasPrefix(payload, []byte("M:")) || bytes.HasPrefix(payload, []byte("Z:")) {
 			if pos := nextMarker(payload, markers); pos >= 0 && (end < 0 || pos < end) {
 				s.readBuf = payload[pos:]
 				continue
 			}
 		}
 		if end < 0 {
-			if bytes.HasPrefix(payload, []byte("M:")) {
+			if bytes.HasPrefix(payload, []byte("M:")) || bytes.HasPrefix(payload, []byte("Z:")) {
 				if !flush && len(payload) <= maxTitleMarker {
 					return
 				}
@@ -217,6 +236,13 @@ func (s *Session) emit(p []byte) {
 	}
 	if s.active != nil && !s.active.started {
 		s.parsed = append(s.parsed, terminalControl(s.active, p)...)
+		s.mu.Unlock()
+		return
+	}
+	if s.active != nil && s.active.transferSilent && !s.active.finished {
+		if r := s.active; r.started && !r.abandoned && r.err == nil {
+			s.captureOutput(r, p, false)
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -561,6 +587,10 @@ func (s *Session) captureOutput(r *request, p []byte, flush bool) {
 }
 
 func (s *Session) reportBlockedInput() {
+	if s.transferInputBlocked {
+		s.parsed = append(s.parsed, []byte("\r\n[文件传输期间终端输入已暂停，请在传输结束后重新输入]\r\n")...)
+		s.transferInputBlocked = false
+	}
 	if s.inputBlocked {
 		s.parsed = append(s.parsed, []byte("\r\n[CLI 执行期间终端输入已暂停，请在完成后重新输入]\r\n")...)
 		s.inputBlocked = false

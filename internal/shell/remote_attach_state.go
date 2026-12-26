@@ -49,10 +49,10 @@ func (s *Session) attachState(previous *attachState, recovery bool) (attachState
 	if s.closed || s.send == nil || s.pty == nil || s.command == nil || s.command.Process == nil {
 		return attachState{}, attachError(control.AttachUnknown, "目标终端尚未启动或已经结束", "请检查会话 ID 并选择仍然打开的 SSH 窗格")
 	}
-	if (previous != nil && s.attachActivity.busy != previous.busy) || s.paste != nil ||
+	if (previous != nil && s.attachActivity.busy != previous.busy) || s.paste != nil || s.transfer != nil ||
 		(!recovery && (s.owner == ControlHumanTakeover || s.active != nil || s.queued != nil ||
 			(previous == nil && s.remote != nil && s.remote.attaching))) {
-		return attachState{}, attachBusy("目标窗格已由人类接管，或有命令、粘贴正在处理")
+		return attachState{}, attachBusy("目标窗格已由人类接管，或有命令、粘贴、文件传输正在处理")
 	}
 	if previous == nil && !recovery && s.remote != nil && s.remote.ready {
 		return attachState{}, attachError(control.AttachForegroundBusy, "目标窗格已经接入远端 Bash", "使用 session status --json 查看当前接入状态")

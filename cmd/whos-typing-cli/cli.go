@@ -116,6 +116,8 @@ func runWithInput(args []string, stdin io.Reader, out, errOut io.Writer) int {
 		err = control.RenameTab(o.tab, o.title)
 	case "session.focus":
 		err = control.FocusSession(o.session)
+	case "file.upload", "file.download", "file.copy":
+		return runFileTransfer(o, out, errOut)
 	}
 	if err != nil {
 		fmt.Fprintln(errOut, err)
