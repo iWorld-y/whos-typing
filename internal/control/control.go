@@ -101,6 +101,7 @@ type ControlManager interface {
 type Diagnostic struct {
 	SessionID       string                 `json:"session_id,omitempty"`
 	Identity        *hostidentity.Identity `json:"identity,omitempty"`
+	Note            string                 `json:"note"`
 	Control         string                 `json:"control"`
 	Remote          string                 `json:"remote"`
 	Unknown         bool                   `json:"unknown_result"`

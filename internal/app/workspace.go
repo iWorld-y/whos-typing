@@ -22,6 +22,8 @@ import (
 type pane struct {
 	id, tabID        string
 	initial          bool
+	noteMu           sync.RWMutex
+	note             string
 	target           control.Executor
 	terminal         *terminal.Terminal
 	life             *session
@@ -37,6 +39,18 @@ type pane struct {
 	cancel           context.CancelFunc
 	closeFn          func()
 	closeOnce        sync.Once
+}
+
+func (p *pane) getNote() string {
+	p.noteMu.RLock()
+	defer p.noteMu.RUnlock()
+	return p.note
+}
+
+func (p *pane) setNote(note string) {
+	p.noteMu.Lock()
+	p.note = note
+	p.noteMu.Unlock()
 }
 
 func (p *pane) close() {
@@ -371,7 +385,7 @@ func (p *pane) info(tabTitle string) control.SessionInfo {
 	if provider, ok := p.target.(interface{ SessionIdentity() hostidentity.Identity }); ok {
 		identity = provider.SessionIdentity().Cached()
 	}
-	return control.SessionInfo{Identity: &identity, SessionID: p.id, TabID: p.tabID, TabTitle: tabTitle, Title: title, Control: owner}
+	return control.SessionInfo{Identity: &identity, SessionID: p.id, TabID: p.tabID, TabTitle: tabTitle, Title: title, Note: p.getNote(), Control: owner}
 }
 
 func (w *workspace) ListSessions() (control.SessionList, error) {

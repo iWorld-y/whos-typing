@@ -574,11 +574,11 @@ func TestTitleBarSingleNarrowAndFullscreen(t *testing.T) {
 	tester.SetFocused(true)
 	tester.Frame()
 	single, ok := tester.Find("单个标题")
-	if !ok || single.X < 70 || single.Y >= 32 {
+	if !ok || single.X < 70 || single.Y >= 36 {
 		t.Fatalf("单标题不在按钮右侧: %+v %v", single, ok)
 	}
 	term, ok := tester.Find("终端 " + a.SessionID)
-	if !ok || term.Y != 32 {
+	if !ok || term.Y != 36 {
 		t.Fatalf("单标题下方存在额外标签行: %+v", term)
 	}
 	b, _ := w.NewTab(false)

@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/transfer"
 
+	"whos-typing/internal/control"
 	"whos-typing/internal/shell"
 	"whos-typing/internal/sshlink"
 )
@@ -21,6 +22,14 @@ type managedController struct {
 	*session
 	pane   *pane
 	update func(func())
+}
+
+func (c managedController) SessionDiagnostic() control.Diagnostic {
+	d := c.ManagedSession.SessionDiagnostic()
+	if c.pane != nil {
+		d.Note = c.pane.getNote()
+	}
+	return d
 }
 
 func (c managedController) Paste(ctx context.Context, text string, notify func() error) error {
