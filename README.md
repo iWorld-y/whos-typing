@@ -45,7 +45,7 @@ Skill 目录中的 `WHOS_TYPING_SKILL` 用于标识来源，分发时需一并�
 ## 环境要求
 
 - macOS 为首个验收平台，需要桌面环境和 Go 1.27.3 或更高版本。
-- 原生界面使用上游 [MyGo](https://github.com/egoist/mygo) `v0.7.4`。终端插件依赖 libghostty-vt。从源码运行时，MyGo 首次获取并校验原生库，需要网络连接；打包后的应用包含该库。
+- 原生界面使用上游 [MyGo](https://github.com/egoist/mygo) `v0.11.1`。终端插件依赖 libghostty-vt。从源码运行时，MyGo 首次获取并校验原生库，需要网络连接；打包后的应用包含该库。
 
 ## 快速开始
 
