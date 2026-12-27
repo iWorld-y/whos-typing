@@ -147,6 +147,88 @@ func TestWorkspaceViewSplitFocusAndResize(t *testing.T) {
 	}
 }
 
+func TestWorkspaceBracketFocus(t *testing.T) {
+	w, conns := overlayTestWorkspace(t)
+	left, _ := w.NewTab(true)
+	right, _ := w.SplitSession(left.SessionID, "right", false)
+	bottom, _ := w.SplitSession(right.SessionID, "down", false)
+	other, _ := w.NewTab(false)
+	view := &workspaceView{workspace: w}
+	tester := ui.NewTester(view.view, 760, 480)
+	tester.SetFocused(true)
+	tester.Frame()
+	press := func(key ui.Key, want string) {
+		t.Helper()
+		tester.Key(ui.Cmd, key)
+		tester.Frame()
+		current, err := w.CurrentSession()
+		if err != nil || current.SessionID != want || !tester.Focused("终端 "+want) {
+			t.Fatalf("按键 %v 后应聚焦 %s，当前为 %+v, %v", key, want, current, err)
+		}
+	}
+	next, prev := ui.KeyBracketRight, ui.KeyBracketLeft
+	before, _ := tester.Find("终端 " + right.SessionID)
+	press(next, right.SessionID)
+	after, _ := tester.Find("终端 " + right.SessionID)
+	edge := ui.Rect{X: after.X + after.W/2, Y: after.Y, W: 10, H: 2}
+	if before != after || !hasAccentPixel(tester.Image(), edge, sessionHighlightColor(false)) {
+		t.Fatal("切换应短暂高亮目标窗格且不改变布局")
+	}
+	tester.Advance(time.Second)
+	if hasAccentPixel(tester.Image(), edge, sessionHighlightColor(false)) {
+		t.Fatal("焦点提示未消失")
+	}
+	tester.Type("right")
+	waitConnContains(t, conns[right.SessionID], "right")
+	press(next, bottom.SessionID)
+	press(next, left.SessionID)
+	press(prev, bottom.SessionID)
+	press(prev, right.SessionID)
+	press(ui.Key2, other.SessionID)
+	press(next, other.SessionID)
+	press(ui.Key1, right.SessionID)
+	tester.Key(ui.Cmd, ui.KeyF)
+	tester.Type("draft")
+	press(prev, left.SessionID)
+	if s := w.panes[right.SessionID].search; s.open || s.query != "draft" {
+		t.Fatalf("切换后应关闭搜索并保留搜索词: %+v", s)
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyI)
+	if err := tester.Click(bottom.SessionID + " 添加备注"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(ui.Cmd, next)
+	tester.Frame()
+	current, err := w.CurrentSession()
+	if !tester.Focused("会话备注输入") || err != nil || current.SessionID != left.SessionID {
+		t.Fatal("编辑备注时不应切换窗格")
+	}
+	tester.Key(0, ui.KeyEscape)
+	w.remove(right.SessionID, nil)
+	press(next, bottom.SessionID)
+	if !view.showSessionOverlay {
+		t.Fatal("切换不应关闭会话浮层")
+	}
+	// 左侧再向下分屏，新窗格的 ID 最大，但布局上位于原有两个窗格之间。
+	lowerLeft, err := w.SplitSession(left.SessionID, "down", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.panes[bottom.SessionID].view.owner = shell.ControlAgent
+	tester.Frame()
+	press(prev, lowerLeft.SessionID)
+	press(prev, left.SessionID)
+	for id, conn := range conns {
+		want := ""
+		if id == right.SessionID {
+			want = "right"
+		}
+		if got := conn.contents(); got != want {
+			t.Fatalf("%s 收到输入 %q，期望 %q", id, got, want)
+		}
+	}
+}
+
 func TestWorkspaceManyLongTabTitlesRemainAccessible(t *testing.T) {
 	requireTerminal(t)
 	w := newWorkspace(testIDs(t), func(id string, onExit func(int)) (*pane, error) {
@@ -574,11 +656,11 @@ func TestTitleBarSingleNarrowAndFullscreen(t *testing.T) {
 	tester.SetFocused(true)
 	tester.Frame()
 	single, ok := tester.Find("单个标题")
-	if !ok || single.X < 70 || single.Y >= 32 {
+	if !ok || single.X < 70 || single.Y >= 36 {
 		t.Fatalf("单标题不在按钮右侧: %+v %v", single, ok)
 	}
 	term, ok := tester.Find("终端 " + a.SessionID)
-	if !ok || term.Y != 32 {
+	if !ok || term.Y != 36 {
 		t.Fatalf("单标题下方存在额外标签行: %+v", term)
 	}
 	b, _ := w.NewTab(false)

@@ -22,6 +22,8 @@ import (
 type pane struct {
 	id, tabID        string
 	initial          bool
+	noteMu           sync.RWMutex
+	note             string
 	target           control.Executor
 	terminal         *terminal.Terminal
 	life             *session
@@ -37,6 +39,18 @@ type pane struct {
 	cancel           context.CancelFunc
 	closeFn          func()
 	closeOnce        sync.Once
+}
+
+func (p *pane) getNote() string {
+	p.noteMu.RLock()
+	defer p.noteMu.RUnlock()
+	return p.note
+}
+
+func (p *pane) setNote(note string) {
+	p.noteMu.Lock()
+	p.note = note
+	p.noteMu.Unlock()
 }
 
 func (p *pane) close() {
@@ -109,6 +123,19 @@ func randomID() (string, error) {
 }
 
 func leaf(id string) *layoutNode { return &layoutNode{id: id, paneID: id} }
+
+// walkPanes 按分屏顺序访问窗格，左右分屏先左后右，上下分屏先上后下。
+func (n *layoutNode) walkPanes(visit func(string)) {
+	if n == nil {
+		return
+	}
+	if n.paneID != "" {
+		visit(n.paneID)
+		return
+	}
+	n.first.walkPanes(visit)
+	n.second.walkPanes(visit)
+}
 
 func (n *layoutNode) find(id string) *layoutNode {
 	if n == nil {
@@ -371,28 +398,18 @@ func (p *pane) info(tabTitle string) control.SessionInfo {
 	if provider, ok := p.target.(interface{ SessionIdentity() hostidentity.Identity }); ok {
 		identity = provider.SessionIdentity().Cached()
 	}
-	return control.SessionInfo{Identity: &identity, SessionID: p.id, TabID: p.tabID, TabTitle: tabTitle, Title: title, Control: owner}
+	return control.SessionInfo{Identity: &identity, SessionID: p.id, TabID: p.tabID, TabTitle: tabTitle, Title: title, Note: p.getNote(), Control: owner}
 }
 
 func (w *workspace) ListSessions() (control.SessionList, error) {
 	w.mu.Lock()
 	list := control.SessionList{Sessions: make([]control.SessionInfo, 0, len(w.panes)), SessionID: w.currentLocked()}
 	for _, tab := range w.tabs {
-		var walk func(*layoutNode)
-		walk = func(n *layoutNode) {
-			if n == nil {
-				return
+		tab.root.walkPanes(func(id string) {
+			if p := w.panes[id]; p != nil {
+				list.Sessions = append(list.Sessions, p.info(w.tabTitleLocked(tab)))
 			}
-			if n.paneID != "" {
-				if p := w.panes[n.paneID]; p != nil {
-					list.Sessions = append(list.Sessions, p.info(w.tabTitleLocked(tab)))
-				}
-				return
-			}
-			walk(n.first)
-			walk(n.second)
-		}
-		walk(tab.root)
+		})
 	}
 	focused := w.windowFocused
 	w.mu.Unlock()

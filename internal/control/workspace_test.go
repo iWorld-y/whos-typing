@@ -17,6 +17,7 @@ import (
 type workspaceStub struct {
 	mu       sync.Mutex
 	sessions map[string]Executor
+	notes    map[string]string
 	current  string
 	tabTitle string
 }
@@ -49,7 +50,7 @@ func (w *workspaceStub) ListSessions() (SessionList, error) {
 	defer w.mu.Unlock()
 	l := SessionList{Sessions: []SessionInfo{}, SessionID: w.current}
 	for id := range w.sessions {
-		l.Sessions = append(l.Sessions, SessionInfo{SessionID: id, TabID: "tab", TabTitle: w.tabTitle, Title: "终端", Control: "human"})
+		l.Sessions = append(l.Sessions, SessionInfo{SessionID: id, TabID: "tab", TabTitle: w.tabTitle, Title: "终端", Note: w.notes[id], Control: "human"})
 	}
 	return l, nil
 }
@@ -59,7 +60,7 @@ func (w *workspaceStub) CurrentSession() (CurrentSession, error) {
 	if w.sessions[w.current] == nil {
 		return CurrentSession{}, errors.New("没有当前会话")
 	}
-	return CurrentSession{SessionInfo: SessionInfo{SessionID: w.current, TabID: "tab", TabTitle: w.tabTitle, Title: "终端", Control: "human"}}, nil
+	return CurrentSession{SessionInfo: SessionInfo{SessionID: w.current, TabID: "tab", TabTitle: w.tabTitle, Title: "终端", Note: w.notes[w.current], Control: "human"}}, nil
 }
 func (w *workspaceStub) NewTab(bool) (CreatedSession, error) {
 	w.mu.Lock()
@@ -467,14 +468,17 @@ func TestStatusSessionJSONLegacyDiagnostics(t *testing.T) {
 	}
 }
 
-type diagnosticTarget struct{ *routedTarget }
+type diagnosticTarget struct {
+	*routedTarget
+	note string
+}
 
 func (p *diagnosticTarget) SessionDiagnostic() Diagnostic {
-	return Diagnostic{Control: p.ControlStatus(), Remote: "not_ready", Unknown: true, SuggestedAction: "接管终端并使用恢复远端接入", Available: true}
+	return Diagnostic{Note: p.note, Control: p.ControlStatus(), Remote: "not_ready", Unknown: true, SuggestedAction: "接管终端并使用恢复远端接入", Available: true}
 }
 
 func TestStatusSessionJSONDiagnostics(t *testing.T) {
-	p := &diagnosticTarget{&routedTarget{id: "a", owner: "agent"}}
+	p := &diagnosticTarget{routedTarget: &routedTarget{id: "a", owner: "agent"}}
 	w := &workspaceStub{sessions: map[string]Executor{"a": p}, current: "a"}
 	path := readTestServer(t, w)
 	var out bytes.Buffer
@@ -490,5 +494,69 @@ func TestStatusSessionJSONDiagnostics(t *testing.T) {
 	}
 	if p.ControlStatus() != "agent" {
 		t.Fatal("查询改变控制方")
+	}
+}
+
+func TestSessionJSONIncludesNoteField(t *testing.T) {
+	a := &diagnosticTarget{routedTarget: &routedTarget{id: "session_01", owner: "human"}, note: "单元测试"}
+	b := &diagnosticTarget{routedTarget: &routedTarget{id: "session_02", owner: "agent"}, note: ""}
+	w := &workspaceStub{
+		sessions: map[string]Executor{"session_01": a, "session_02": b},
+		notes:    map[string]string{"session_01": "单元测试", "session_02": ""},
+		current:  "session_01",
+		tabTitle: "本地开发",
+	}
+	path := readTestServer(t, w)
+
+	assertNote := func(label string, raw []byte, want string) {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("%s JSON 解析失败: %v", label, err)
+		}
+		if val, ok := m["note"]; !ok || val != want {
+			t.Fatalf("%s note=%#v (present=%t)，期望 %q; raw=%s", label, val, ok, want, raw)
+		}
+	}
+
+	// 1. session list --json 始终含 note 字符串（含空字符串）。
+	list, err := listWorkspace(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawList, _ := json.Marshal(list)
+	var decodedList struct {
+		Sessions []json.RawMessage `json:"sessions"`
+	}
+	if err := json.Unmarshal(rawList, &decodedList); err != nil || len(decodedList.Sessions) != 2 {
+		t.Fatalf("session list 异常: %s %v", rawList, err)
+	}
+	for _, item := range decodedList.Sessions {
+		var meta struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(item, &meta)
+		assertNote("session.list/"+meta.SessionID, item, w.notes[meta.SessionID])
+	}
+
+	// 2. session current --json 与 session status --json 均含 note 字符串（含空字符串）。
+	for _, id := range []string{"session_01", "session_02"} {
+		want := w.notes[id]
+		w.mu.Lock()
+		w.current = id
+		w.mu.Unlock()
+
+		cur, err := currentWorkspace(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawCur, _ := json.Marshal(cur)
+		assertNote("session.current/"+id, rawCur, want)
+
+		var statusBuf bytes.Buffer
+		if err := statusSessionJSON(path, id, &statusBuf); err != nil {
+			t.Fatal(err)
+		}
+		assertNote("session.status/"+id, statusBuf.Bytes(), want)
 	}
 }

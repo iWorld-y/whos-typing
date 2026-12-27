@@ -21,6 +21,7 @@ type SessionInfo struct {
 	TabID     string                 `json:"tab_id"`
 	TabTitle  string                 `json:"tab_title"`
 	Title     string                 `json:"title"`
+	Note      string                 `json:"note"`
 	Control   string                 `json:"control"`
 }
 

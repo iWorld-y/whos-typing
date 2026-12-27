@@ -3,18 +3,27 @@ package app
 
 import (
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 )
 
 type workspaceView struct {
-	workspace    *workspace
-	update       func(func())
-	message      string
-	ratios       map[string]*float32
-	openSettings func()
-	dialogs      fileDialogHooks
+	workspace          *workspace
+	update             func(func())
+	message            string
+	ratios             map[string]*float32
+	openSettings       func()
+	dialogs            fileDialogHooks
+	showSessionOverlay bool
+	noteEditor         noteEditorState
+	copiedID           string
+	copiedUntil        time.Time
+	modalBlocked       func() bool
+	focusHintID        string
+	focusHintUntil     time.Time
 }
 
 func (v *workspaceView) report(err error) {
@@ -53,7 +62,10 @@ func (v *workspaceView) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyT, func() { v.create("", "") })
 	c.OnShortcut(ui.Cmd, ui.KeyD, func() { v.splitCurrent("right") })
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyD, func() { v.splitCurrent("down") })
+	c.OnShortcut(ui.Cmd, ui.KeyBracketLeft, func() { v.cyclePane(c, -1) })
+	c.OnShortcut(ui.Cmd, ui.KeyBracketRight, func() { v.cyclePane(c, 1) })
 	c.OnShortcut(ui.Cmd, ui.KeyF, v.openSearch)
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyI, v.toggleSessionOverlay)
 	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
 		index := i
 		c.OnShortcut(ui.Cmd, key, func() { v.selectTab(index) })
@@ -69,20 +81,25 @@ func (v *workspaceView) view(c *ui.Context) {
 		c.OnShortcut(ui.Cmd, ui.KeyG, func() { v.navigateSearch(false) })
 		c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { v.navigateSearch(true) })
 		c.OnShortcut(0, ui.KeyEscape, func() { v.closeSearch(p) })
+	} else if v.showSessionOverlay && !v.noteEditor.open {
+		c.OnShortcut(0, ui.KeyEscape, v.hideSessionOverlay)
 	}
 	ui.Column(c).Fill().Children(func() {
 		v.tabBar(c, w)
 		if v.message != "" {
 			ui.Text(c.Key("workspace-error"), v.message).TextColor(ui.Hex("#cc3333"))
 		}
-		request := w.focusRequest
+		request := ""
+		if !v.noteEditor.open {
+			request = w.focusRequest
+		}
 		actual := ""
 		if tab := w.tabLocked(w.selected); tab != nil {
 			ui.Box(c.Key("workspace-content")).FillWidth().Grow(1).Clip().Children(func() {
 				v.node(c, tab.root, request, &actual)
 			})
 		}
-		if actual != "" && request == "" && actual != w.currentLocked() {
+		if actual != "" && request == "" && !v.noteEditor.open && actual != w.currentLocked() {
 			p := w.panes[actual]
 			if p != nil {
 				if old := w.panes[w.currentLocked()]; old != nil {
@@ -104,6 +121,28 @@ func (v *workspaceView) view(c *ui.Context) {
 			}
 		}
 	})
+	v.viewNoteEditor(c, w)
+}
+
+// cyclePane 仅在当前标签内按布局顺序前进或后退一个窗格，首尾相接。
+func (v *workspaceView) cyclePane(c *ui.Context, step int) {
+	if v.noteEditor.open || (v.modalBlocked != nil && v.modalBlocked()) {
+		return
+	}
+	w := v.workspace
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	tab := w.tabLocked(w.selected)
+	if tab == nil || tab.root.paneID != "" {
+		return
+	}
+	var ids []string
+	tab.root.walkPanes(func(id string) { ids = append(ids, id) })
+	index := slices.Index(ids, tab.last)
+	id := ids[(index+step+len(ids))%len(ids)]
+	w.markFocusLocked(id)
+	v.focusHintID = id
+	v.focusHintUntil = c.Now().Add(450 * time.Millisecond)
 }
 
 // selectTab 按当前位置切换，不把快捷键中的数字当作标识。
@@ -137,52 +176,50 @@ func (v *workspaceView) tabMenu(e ui.Element, w *workspace, tab *workspaceTab) {
 	})
 }
 
-// tabBar 在系统窗口按钮以外绘制标题或等宽标签。
+// tabBar 在系统窗口按钮与右侧设置图标之间绘制标题或等宽标签。
 func (v *workspaceView) tabBar(c *ui.Context, w *workspace) {
 	bar := c.TitleBar()
-	height := max(bar.Height, 32)
+	height := max(bar.Height, 36)
 	ui.Row(c.Key("tabs-row")).FillWidth().Height(height).Padding(0, bar.Right+8, 0, bar.Left+8).AlignItems(ui.Center).DragWindow().Children(func() {
-		if v.openSettings != nil {
-			if ui.Button(c.Key("settings"), "设置").KeepFocus().Shrink(0).Clicked() {
-				v.openSettings()
-			}
-		}
-		if len(w.tabs) == 0 {
-			return
-		}
-		if len(w.tabs) == 1 {
+		switch len(w.tabs) {
+		case 0:
+			ui.Spacer(c)
+		case 1:
 			item := w.tabs[0]
 			title := w.tabTitleLocked(item)
-			box := ui.Row(c.Key("single-title")).FillWidth().Height(height).MinWidth(0).AlignItems(ui.Center).DragWindow()
+			box := ui.Row(c.Key("single-title")).Grow(1).MinWidth(0).Height(height).AlignItems(ui.Center).DragWindow()
 			v.tabMenu(box, w, item)
 			box.Children(func() { ui.Text(c, title).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0).Tooltip(title) })
-			return
-		}
-		selected := 0
-		for i, tab := range w.tabs {
-			if tab.id == w.selected {
-				selected = i
-				break
-			}
-		}
-		old := selected
-		tabs := ui.TabsBase(c.Key("workspace-tabs"), &selected, len(w.tabs))
-		tabs.List.FillWidth().Height(height).MinWidth(0).Children(func() {
-			for i, item := range w.tabs {
-				title := w.tabTitleLocked(item)
-				c.Key("tab-" + item.id)
-				tab := tabs.Tab(i).WidthPercent(100/float32(len(w.tabs))).MinWidth(0).Shrink(1).Height(height).Padding(0, 8).AlignItems(ui.Center).Label(title).Tooltip(title)
-				v.tabMenu(tab, w, item)
-				if i == selected {
-					tab.FontWeight(600)
-				} else {
-					tab.Background(c.Theme().Surface)
+		default:
+			selected := 0
+			for i, tab := range w.tabs {
+				if tab.id == w.selected {
+					selected = i
+					break
 				}
-				tab.Children(func() { ui.Text(c, title).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0) })
 			}
-		})
-		if tabs.List.Changed() && selected != old && selected >= 0 && selected < len(w.tabs) {
-			w.markFocusLocked(w.tabs[selected].last)
+			old := selected
+			tabs := ui.TabsBase(c.Key("workspace-tabs"), &selected, len(w.tabs))
+			tabs.List.Grow(1).MinWidth(0).Height(height).Children(func() {
+				for i, item := range w.tabs {
+					title := w.tabTitleLocked(item)
+					c.Key("tab-" + item.id)
+					tab := tabs.Tab(i).WidthPercent(100/float32(len(w.tabs))).MinWidth(0).Shrink(1).Height(height).Padding(0, 8).AlignItems(ui.Center).Label(title).Tooltip(title)
+					v.tabMenu(tab, w, item)
+					if i == selected {
+						tab.FontWeight(600)
+					} else {
+						tab.Background(c.Theme().Surface)
+					}
+					tab.Children(func() { ui.Text(c, title).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0) })
+				}
+			})
+			if tabs.List.Changed() && selected != old && selected >= 0 && selected < len(w.tabs) {
+				w.markFocusLocked(w.tabs[selected].last)
+			}
+		}
+		if v.openSettings != nil {
+			v.settingsButton(c)
 		}
 	})
 }
@@ -200,7 +237,9 @@ func (v *workspaceView) node(c *ui.Context, n *layoutNode, request string, actua
 			if p.search.open {
 				v.searchBar(c, p)
 			}
-			ui.Box(c.Key("pane-terminal-area-" + p.id)).FillWidth().Grow(1).MinHeight(0).Children(func() {
+			area := ui.Box(c.Key("pane-terminal-area-" + p.id)).FillWidth().Grow(1).MinHeight(0)
+			areaWidth := area.Bounds().W
+			area.Children(func() {
 				p.view.view(c, func() {
 					e := terminal.View(c.Key("terminal-"+p.id), p.terminal).Label(fmt.Sprintf("终端 %s", p.id)).Fill().Bind(&p.focus)
 					if request == p.id {
@@ -214,6 +253,14 @@ func (v *workspaceView) node(c *ui.Context, n *layoutNode, request string, actua
 					p.paste.view(c, p.id, p.tabID)
 				}
 				v.viewPaneTransfer(c, p)
+				if p.id == v.focusHintID && p.id == v.workspace.currentLocked() && c.Now().Before(v.focusHintUntil) {
+					ui.Box(c.Key("focus-hint-"+p.id)).Absolute().Fill().IgnoreInput(true).
+						Border(2, sessionHighlightColor(c.Theme().Dark))
+					c.After(v.focusHintUntil.Sub(c.Now()))
+				}
+				if v.showSessionOverlay {
+					v.viewSessionBadge(c, p, v.workspace.currentLocked() == p.id, areaWidth)
+				}
 			})
 		})
 		return

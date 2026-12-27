@@ -27,6 +27,14 @@ type controller struct {
 	update       func(func())
 }
 
+func (c controller) SessionDiagnostic() control.Diagnostic {
+	d := c.Session.SessionDiagnostic()
+	if c.pane != nil {
+		d.Note = c.pane.getNote()
+	}
+	return d
+}
+
 type appError struct {
 	mu  sync.Mutex
 	err error
@@ -65,6 +73,7 @@ func Run() error {
 		return err
 	}
 	prefs, prefsErr := settings.Load(filepath.Join(configDir, "whos-typing"))
+	setupApplicationMenu()
 	var startup appError
 	var ws *workspace
 	mygo.App.WhenReady(func() {
@@ -87,6 +96,7 @@ func Run() error {
 		}
 		view.workspace = ws
 		view.openSettings = settingsWindow.open
+		view.modalBlocked = func() bool { return confirmation.open }
 		ws.onPromptTransfer = view.handlePromptTransfer
 		ws.onDirectTransfer = view.handleDirectTransfer
 		view.dialogs = fileDialogHooks{
@@ -139,7 +149,11 @@ func Run() error {
 				view.report(err)
 			}
 		}
-		win.OnClosed(func() { go func() { ws.shutdown(); mygo.App.Quit() }() })
+		cleanupSessionMenu := func() {}
+		win.OnClosed(func() {
+			cleanupSessionMenu()
+			go func() { ws.shutdown(); mygo.App.Quit() }()
+		})
 		if _, err := ws.NewTab(false); err != nil {
 			startup.set(err)
 			win.Close()
@@ -148,6 +162,9 @@ func Run() error {
 		go server.Serve(ws)
 		started = true
 		win.Show()
+		cleanupSessionMenu = installSessionMenuDelegate(func() {
+			win.Update(func() { view.toggleSessionOverlay() })
+		})
 		go installBundledCLI(ctx, win)
 	})
 	err = mygo.App.Run()
