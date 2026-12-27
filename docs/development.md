@@ -6,7 +6,7 @@ whos-typing 使用 Go 和 MyGo 原生 UI，在一个窗口中运行多个独立�
 
 - 首个验收平台为 macOS，需要可用的桌面会话。
 - Go 版本要求为 1.27.3 或更高，依赖版本以 go.mod 为准。
-- MyGo 使用原始上游 `github.com/egoist/mygo v0.7.4`，不使用 fork、本地 `replace` 或 go.work 替换。
+- MyGo 使用原始上游 `github.com/egoist/mygo v0.11.1`，不使用 fork、本地 `replace` 或 go.work 替换。
 - 原生终端插件使用 libghostty-vt。开发启动时由 MyGo 获取并校验对应原生库，首次运行需要网络访问；不需要自行编译 Ghostty。
 
 ## 构建
@@ -337,7 +337,7 @@ GOWORK=off go test ./...
 openspec validate --specs --strict
 ```
 
-依赖信息中的 `Path` 应为 `github.com/egoist/mygo`，`Version` 应为 `v0.7.4`，不得出现 `Replace`。该版本已提供搜索与自定义标题栏接口，无需为本次功能升级。darwin-arm64 配套原生库 SHA-256 为 `6f385d3221f8c776ba40530db9baf8c71478907897959849896eeb0ddbf16b41`，以依赖内清单为准。代码提交前使用 `gofmt` 格式化修改的 Go 文件。
+依赖信息中的 `Path` 应为 `github.com/egoist/mygo`，`Version` 应为 `v0.11.1`，不得出现 `Replace`。该版本已提供搜索与自定义标题栏接口，无需为本次功能升级。darwin-arm64 配套原生库 SHA-256 为 `6f385d3221f8c776ba40530db9baf8c71478907897959849896eeb0ddbf16b41`，以依赖内清单为准。代码提交前使用 `gofmt` 格式化修改的 Go 文件。
 
 ## 交互验收
 
