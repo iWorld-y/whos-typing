@@ -3,6 +3,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
@@ -21,6 +22,8 @@ type workspaceView struct {
 	copiedID           string
 	copiedUntil        time.Time
 	modalBlocked       func() bool
+	focusHintID        string
+	focusHintUntil     time.Time
 }
 
 func (v *workspaceView) report(err error) {
@@ -59,6 +62,8 @@ func (v *workspaceView) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyT, func() { v.create("", "") })
 	c.OnShortcut(ui.Cmd, ui.KeyD, func() { v.splitCurrent("right") })
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyD, func() { v.splitCurrent("down") })
+	c.OnShortcut(ui.Cmd, ui.KeyBracketLeft, func() { v.cyclePane(c, -1) })
+	c.OnShortcut(ui.Cmd, ui.KeyBracketRight, func() { v.cyclePane(c, 1) })
 	c.OnShortcut(ui.Cmd, ui.KeyF, v.openSearch)
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyI, v.toggleSessionOverlay)
 	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
@@ -117,6 +122,27 @@ func (v *workspaceView) view(c *ui.Context) {
 		}
 	})
 	v.viewNoteEditor(c, w)
+}
+
+// cyclePane 仅在当前标签内按布局顺序前进或后退一个窗格，首尾相接。
+func (v *workspaceView) cyclePane(c *ui.Context, step int) {
+	if v.noteEditor.open || (v.modalBlocked != nil && v.modalBlocked()) {
+		return
+	}
+	w := v.workspace
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	tab := w.tabLocked(w.selected)
+	if tab == nil || tab.root.paneID != "" {
+		return
+	}
+	var ids []string
+	tab.root.walkPanes(func(id string) { ids = append(ids, id) })
+	index := slices.Index(ids, tab.last)
+	id := ids[(index+step+len(ids))%len(ids)]
+	w.markFocusLocked(id)
+	v.focusHintID = id
+	v.focusHintUntil = c.Now().Add(450 * time.Millisecond)
 }
 
 // selectTab 按当前位置切换，不把快捷键中的数字当作标识。
@@ -227,6 +253,11 @@ func (v *workspaceView) node(c *ui.Context, n *layoutNode, request string, actua
 					p.paste.view(c, p.id, p.tabID)
 				}
 				v.viewPaneTransfer(c, p)
+				if p.id == v.focusHintID && p.id == v.workspace.currentLocked() && c.Now().Before(v.focusHintUntil) {
+					ui.Box(c.Key("focus-hint-"+p.id)).Absolute().Fill().IgnoreInput(true).
+						Border(2, sessionHighlightColor(c.Theme().Dark))
+					c.After(v.focusHintUntil.Sub(c.Now()))
+				}
 				if v.showSessionOverlay {
 					v.viewSessionBadge(c, p, v.workspace.currentLocked() == p.id, areaWidth)
 				}
