@@ -23,9 +23,11 @@ whos-typing 使用 Go 和 MyGo 原生 UI，在一个窗口中运行多个独立�
 make release
 ```
 
-在目标架构的 Mac 上安装 fish，并用 `gh` 登录有发布权限的 GitHub 账号。正式发布使用 Apple Silicon。默认由 GitHub 生成发布说明，也可以运行 `RELEASE_NOTES=/tmp/notes.md make release` 指定说明文件。
+在目标架构的 Mac 上用 `gh` 登录有发布权限的 GitHub 账号。正式发布使用 Apple Silicon。默认由 GitHub 生成发布说明，也可以运行 `RELEASE_NOTES=/tmp/notes.md make release` 指定说明文件。
 
-命令先运行发布脚本测试，确认工作区干净、本地与远端 `master` 一致且版本标签和 Release 均不存在。随后在本机执行 `make package` 和 `scripts/verify-dmg.sh`，校验版本、架构、签名、Skill 和原生库，并运行项目测试、静态检查及竞态测试。通过后再次核对提交，推送 `v<版本号>` 标签并将 DMG 上传至 GitHub 草稿。附件名称和 SHA-256 符合预期后才正式发布。单独推送标签不会触发打包。
+命令确认工作区干净、本地与远端 `master` 一致且版本标签和 Release 均不存在。随后在本机执行 `make package` 和 `scripts/verify-dmg.sh`，校验镜像完整性、版本、架构、签名、Skill 和原生库。通过后再次核对提交，推送 `v<版本号>` 标签并将 DMG 上传至 GitHub 草稿。附件名称和 SHA-256 符合预期后才正式发布。单独推送标签不会触发打包。
+
+测试与发布独立执行。`make test` 运行发布脚本测试、全量 Go 测试和 `go vet`，`make test-race` 对 app、control、shell 和 cliinstall 运行竞态测试。要覆盖原生终端和 fish 用例，请安装 fish 并将 `MYGO_GHOSTTY_VT` 指向可用的 libghostty-vt。
 
 如果推送标签后中断，先核对远端标签、草稿和本地 DMG 的摘要，再补齐缺失步骤。脚本不会覆盖已有标签或发布物。
 

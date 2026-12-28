@@ -111,11 +111,11 @@ CLI 超时或断开不代表命令已停止，结果可能未知。先在 GUI �
 
 在 macOS 上执行 `make package`，可以在 `output/` 生成当前 Go 架构的 DMG。打包要求和签名说明见 [开发文档](docs/development.md)。
 
-发布前，在 `mygo.json` 中更新版本号并推送到 `master`。在已登录 GitHub CLI 的 Mac 上执行 `make release`。脚本在本机打包、校验 DMG 并运行测试，随后推送版本标签、上传 DMG，核对 SHA-256 后发布 GitHub Release。
+发布前，在 `mygo.json` 中更新版本号并推送到 `master`。在已登录 GitHub CLI 的 Mac 上执行 `make release`。脚本在本机打包、校验 DMG，随后推送版本标签、上传 DMG，核对 SHA-256 后发布 GitHub Release。测试独立运行，发布时不会重复执行。
 
 ```sh
-GOWORK=off go test ./...
-GOWORK=off go vet ./...
+make test
+make test-race
 openspec validate --specs --strict
 ```
 

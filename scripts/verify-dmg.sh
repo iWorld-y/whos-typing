@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 校验 DMG 内容，并使用随包原生库执行项目测试。
+# 校验 DMG 完整性、应用签名及随包资源。
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -58,13 +58,8 @@ cmp skills/whos-typing-cli/SKILL.md "$skill/SKILL.md"
 cmp skills/whos-typing-cli/WHOS_TYPING_SKILL "$skill/WHOS_TYPING_SKILL"
 codesign --verify --deep --strict "$app"
 
-export MYGO_GHOSTTY_VT="$library" GOWORK=off
-CGO_ENABLED=0 go test -count=1 ./...
-CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=1 go test -race -count=1 ./internal/app ./internal/control ./internal/shell ./internal/cliinstall
-
 hdiutil detach "$mount_dir" >/dev/null
 mounted=false
 rmdir "$mount_dir"
 trap - EXIT
-printf 'DMG、版本、架构和测试均已通过：%s\n' "$dmg"
+printf 'DMG 完整性、版本、架构、签名及随包资源校验通过：%s\n' "$dmg"
