@@ -110,6 +110,49 @@ func waitRemoteReady(t *testing.T, f *fixture) {
 	t.Fatalf("远端未就绪: %q", f.screen())
 }
 
+func TestRemoteCommandCompactPayload(t *testing.T) {
+	token := strings.Repeat("a", 32)
+	payload := strings.Repeat("Az09+/", 1200) + "=="
+	empty, err := remoteCommand(token, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := remoteCommand(token, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(line) - len(empty); n != len(payload) {
+		t.Fatalf("Base64 载荷从 %d 字节膨胀到 %d 字节", len(payload), n)
+	}
+}
+
+func TestRemoteCommandByteRoundTrip(t *testing.T) {
+	if _, err := remoteCommand("test", "a\x00b"); err == nil {
+		t.Fatal("未拒绝 NUL")
+	}
+	var data strings.Builder
+	for i := 1; i <= 255; i++ {
+		data.WriteByte(byte(i))
+	}
+	data.WriteString("中文 !! \\c \\0123 $(echo bad) 末尾\n\n")
+	line, err := remoteCommand("test", "printf '%s' "+remoteQuote(data.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(line, "\r") || strings.IndexFunc(line[:len(line)-1], func(r rune) bool {
+		return r < ' ' || r > '~' || r == '!'
+	}) >= 0 {
+		t.Fatal("远端命令必须是单行可打印 ASCII，且不能触发历史展开")
+	}
+	const hooks = "__wt_begin_test(){ :; }; __wt_restore_test(){ :; }; __wt_end_test(){ return \"$1\"; }; "
+	cmd := exec.Command("/bin/bash", "--noprofile", "--norc", "-c", hooks+strings.TrimSuffix(line, "\r"))
+	cmd.Env = []string{"LC_ALL=C"}
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != data.String() {
+		t.Fatalf("Bash 字节还原失败: %v, 输出 %q", err, out)
+	}
+}
+
 func TestRemoteAttachAndShellState(t *testing.T) {
 	f := remoteFixture(t)
 	attachFixture(t, f)
@@ -120,6 +163,7 @@ func TestRemoteAttachAndShellState(t *testing.T) {
 	}{
 		{"printf 'hello\\n'", "hello\r\n", 0},
 		{"printf \"a'b\\n\"\nprintf 'next\\n'\n", "a'b\r\nnext\r\n", 0},
+		{"printf '%s' '!! \\c \\0123 $(echo bad) 中文'", "!! \\c \\0123 $(echo bad) 中文", 0},
 		{"false", "", 1},
 		{"printf '%s' \"$?\"", "1", 0},
 		{"export WT_REMOTE=ok; cd /tmp", "", 0},

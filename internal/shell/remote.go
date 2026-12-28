@@ -404,9 +404,14 @@ func remoteCommand(token, command string) (string, error) {
 		return "", errors.New("远端命令不能包含 NUL 字节")
 	}
 	var encoded strings.Builder
+	encoded.Grow(len(command))
 	for _, b := range []byte(command) {
-		encoded.WriteString(`\0`)
-		encoded.WriteString(fmt.Sprintf("%03o", b))
+		// 缩短交互式 Bash 的输入行。单引号、%b 转义符、历史展开符和非打印字节仍用八进制。
+		if b >= ' ' && b <= '~' && b != '\'' && b != '\\' && b != '!' {
+			encoded.WriteByte(b)
+		} else {
+			fmt.Fprintf(&encoded, `\0%03o`, b)
+		}
 	}
 	data := "__wt_data_" + token
 	return fmt.Sprintf(`__wt_begin_%s; %s="$(builtin printf '%%b_' '%s')"; __wt_restore_%s; eval "${%s%%_}"; __wt_end_%s "$?"`+"\r", token, data, encoded.String(), token, data, token), nil
