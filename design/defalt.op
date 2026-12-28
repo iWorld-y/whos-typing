@@ -1,0 +1,25 @@
+{
+  "version": "0.11.0",
+  "children": [
+    {
+      "type": "frame",
+      "id": "n10",
+      "name": "Frame",
+      "x": -63.04075440764427,
+      "y": 26.821945279836655,
+      "width": 1200.0,
+      "height": 800.0,
+      "fill": [
+        {
+          "type": "solid",
+          "color": "#FFFFFF"
+        }
+      ],
+      "children": []
+    }
+  ],
+  "editorMeta": {
+    "activePageIndex": 0,
+    "preserveAuthoredGeometry": false
+  }
+}
