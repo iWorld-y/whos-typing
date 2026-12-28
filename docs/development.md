@@ -23,7 +23,11 @@ whos-typing 使用 Go 和 MyGo 原生 UI，在一个窗口中运行多个独立�
 make release
 ```
 
-命令检查本地和远端 `master` 是否一致，以及版本标签是否已存在；检查通过后推送 `v<版本号>` 标签。GitHub Actions 使用 macOS ARM runner 构建 DMG，检查版本、架构、签名、Skill 和原生库，运行测试后创建 GitHub Release。手动运行 Release 工作流只构建和上传 Actions 产物，不创建 Release。
+在目标架构的 Mac 上安装 fish，并用 `gh` 登录有发布权限的 GitHub 账号。正式发布使用 Apple Silicon。默认由 GitHub 生成发布说明，也可以运行 `RELEASE_NOTES=/tmp/notes.md make release` 指定说明文件。
+
+命令先运行发布脚本测试，确认工作区干净、本地与远端 `master` 一致且版本标签和 Release 均不存在。随后在本机执行 `make package` 和 `scripts/verify-dmg.sh`，校验版本、架构、签名、Skill 和原生库，并运行项目测试、静态检查及竞态测试。通过后再次核对提交，推送 `v<版本号>` 标签并将 DMG 上传至 GitHub 草稿。附件名称和 SHA-256 符合预期后才正式发布。单独推送标签不会触发打包。
+
+如果推送标签后中断，先核对远端标签、草稿和本地 DMG 的摘要，再补齐缺失步骤。脚本不会覆盖已有标签或发布物。
 
 ## 启动
 

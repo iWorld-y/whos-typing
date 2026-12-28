@@ -8,6 +8,7 @@ package: build
 	@sh scripts/package-macos.sh
 
 release:
+	@bash scripts/release_test.sh
 	@bash scripts/release.sh
 
 # 后台任务启用作业控制，确保内置 Bash 的 Ctrl+C 可用。
