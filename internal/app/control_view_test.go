@@ -51,8 +51,33 @@ func TestControlViewCapsuleFloatsAtTopCenter(t *testing.T) {
 }
 
 type fakeViewControl struct {
-	view      *controlView
-	returnErr error
+	view       *controlView
+	returnErr  error
+	canRecover bool
+}
+
+func (f *fakeViewControl) CanShowRemoteRecovery() bool { return f.canRecover }
+
+func TestControlViewRecoveryAfterRelease(t *testing.T) {
+	view := &controlView{owner: shell.ControlHuman}
+	controller := &fakeViewControl{view: view, canRecover: true}
+	view.control = controller
+	called := 0
+	view.recoverRemote = func() { called++; view.recovering = true }
+	tester := ui.NewTester(func(c *ui.Context) {
+		view.view(c, func() { ui.Text(c, "终端内容") })
+	}, 320, 180)
+	tester.Frame()
+	if tester.HasText("接管") || tester.HasText("交还 Agent") || called != 0 {
+		t.Fatalf("普通人类控制仅应提供恢复入口: %v", tester.Texts())
+	}
+	if err := tester.Click("恢复远端接入"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
+	if called != 1 || view.owner != shell.ControlHuman || tester.HasText("恢复远端接入") {
+		t.Fatal("恢复中不得重复点击或提前交还")
+	}
 }
 
 func (f *fakeViewControl) TakeOver() { f.view.owner = shell.ControlHumanTakeover }

@@ -157,7 +157,7 @@ func (s *Session) ReleaseControl() error {
 	unknown := len(s.unconfirmed) != 0 || (s.remote != nil && s.remote.orphan != nil && !s.remote.orphan.finished)
 	busy := s.queued != nil || s.active != nil || s.paste != nil || s.transfer != nil
 	if s.remote != nil && (unknown || (!busy && !s.remote.ready && !s.remote.attaching)) {
-		return errors.New("远端状态未同步或结果未知，请接管后使用恢复远端接入")
+		return errors.New("远端状态未同步或结果未知，请" + s.remoteRecoveryAction())
 	}
 	if busy || len(s.unconfirmed) != 0 || (s.remote != nil && s.remote.attaching) {
 		return errors.New("命令仍在执行或状态未知，请等待终端空闲后再交还")
@@ -289,19 +289,40 @@ func (s *Session) SessionDiagnostic() control.Diagnostic {
 	action := "none"
 	busy := s.queued != nil || s.active != nil || s.transfer != nil
 	if s.remote != nil && (currentUnknown || (!busy && !s.remote.ready && !s.remote.attaching)) {
-		action = "接管终端并使用恢复远端接入"
+		action = s.remoteRecoveryAction()
 	} else if s.transfer != nil {
 		action = "等待当前文件传输完成"
 	} else if busy {
 		action = "等待当前命令完成"
 	}
 	identity := s.sessionIdentityLocked()
-	return control.Diagnostic{Identity: &identity, Control: owner, Remote: state, Unknown: unknown, SuggestedAction: action, Available: true}
+	d := control.Diagnostic{Identity: &identity, Control: owner, Remote: state, Unknown: unknown, SuggestedAction: action, Available: true}
+	if r := s.remote; r != nil && !r.attaching {
+		d.RemoteInput = &control.RemoteInputDiagnostic{Pending: r.pending, Dirty: r.dirty, Orphan: r.orphan != nil}
+	}
+	return d
 }
 
-// CanShowRemoteRecovery 表示人类接管后可以申请恢复远端目标。
+// remoteRecoveryAction 根据当前控制方返回实际可用的操作。调用方须持有 s.mu。
+func (s *Session) remoteRecoveryAction() string {
+	switch {
+	case s.owner == ControlAgent:
+		return "接管终端并使用恢复远端接入"
+	case s.remote.dirty || s.keys > s.submitted:
+		return "完成或取消当前输入"
+	case s.owner == ControlHumanTakeover || s.canRecoverPendingPrompt():
+		return "确认目标 Bash 已回到空提示符后点击「恢复远端接入」"
+	case s.remote.pending > 0 || s.active != nil || s.queued != nil:
+		return "等待前台命令完成或处理交互提示"
+	default:
+		return "确认目标 Bash 已回到空提示符后重新接入"
+	}
+}
+
+// CanShowRemoteRecovery 表示当前窗格能否提供人工恢复入口。
 func (s *Session) CanShowRemoteRecovery() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.closed && s.owner == ControlHumanTakeover && s.remote != nil && !s.remote.attaching
+	return !s.closed && s.remote != nil && !s.remote.attaching &&
+		(s.owner == ControlHumanTakeover || s.canRecoverPendingPrompt())
 }

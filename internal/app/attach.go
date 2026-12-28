@@ -107,7 +107,7 @@ func (a *attachConfirmation) view(c *ui.Context) {
 	}
 	message := "请确认目标终端已登录目标服务器，并停在远端 Bash 的空提示符。确认后，程序将自动输入接入命令。"
 	if a.recovery {
-		message = "请确认目标终端已停在远端 Bash 的空提示符。恢复将放弃等待旧请求，其结果仍然未知；不会重放命令或中断连接。"
+		message = "请确认目标终端已停在远端 Bash 空提示符，没有排队的输入或仍在运行的程序。确认后将重新接入并交还 Agent。如有未完成的旧请求，将放弃等待并保留结果未知状态。"
 	}
 	if a.sessionID != "" {
 		message += fmt.Sprintf("\n会话: %s\n标签页: %s", a.sessionID, a.tabID)

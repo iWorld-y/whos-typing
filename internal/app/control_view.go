@@ -77,17 +77,21 @@ func (v *controlView) view(c *ui.Context, content func()) {
 			}
 		})
 		area.Children(content)
-		if v.owner != shell.ControlHuman {
+		showRecovery := v.recoverable && v.owner == shell.ControlHumanTakeover
+		if status, ok := v.control.(interface{ CanShowRemoteRecovery() bool }); ok && v.recoverRemote != nil {
+			showRecovery = showRecovery || status.CanShowRemoteRecovery()
+		}
+		if v.owner != shell.ControlHuman || showRecovery || v.recovering {
 			width := area.Bounds().W
 			if width <= 0 {
 				width, _ = c.Size()
 			}
-			v.controlBar(c, width)
+			v.controlBar(c, width, showRecovery)
 		}
 	})
 }
 
-func (v *controlView) controlBar(c *ui.Context, width float32) {
+func (v *controlView) controlBar(c *ui.Context, width float32, showRecovery bool) {
 	textColor, agentColor, errorColor := ui.Hex("#081a2c"), ui.Hex("#0b2137"), ui.Hex("#241408")
 	buttonColor := ui.RGBA(255, 255, 255, 0.10)
 	if c.Theme().Dark {
@@ -99,6 +103,9 @@ func (v *controlView) controlBar(c *ui.Context, width float32) {
 		Material(glass.Glass{Tint: ui.RGBA(44, 77, 112, 0.30)}).
 		Shadow(0, 3, 8, 0, ui.RGBA(16, 27, 48, 0.15)).Children(func() {
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Wrap().Children(func() {
+			if v.owner == shell.ControlHuman {
+				return
+			}
 			key, label := "take-over", "接管"
 			if v.owner == shell.ControlAgent {
 				ui.Text(c, "agent 正在控制").FontSize(14).Bold().TextColor(agentColor).SingleLine().Shrink(0).Translate(0, -0.5)
@@ -128,11 +135,7 @@ func (v *controlView) controlBar(c *ui.Context, width float32) {
 				}
 			}
 		})
-		showRecovery := v.recoverable
-		if status, ok := v.control.(interface{ CanShowRemoteRecovery() bool }); ok && status.CanShowRemoteRecovery() {
-			showRecovery = true
-		}
-		if v.owner == shell.ControlHumanTakeover && showRecovery && v.recoverRemote != nil && !v.recovering {
+		if v.owner != shell.ControlAgent && showRecovery && v.recoverRemote != nil && !v.recovering {
 			if ui.Button(c.Key("recover-remote"), "恢复远端接入").KeepFocus().Clicked() {
 				v.recoverRemote()
 			}

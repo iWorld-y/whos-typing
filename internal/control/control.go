@@ -104,9 +104,17 @@ type Diagnostic struct {
 	Note            string                 `json:"note"`
 	Control         string                 `json:"control"`
 	Remote          string                 `json:"remote"`
+	RemoteInput     *RemoteInputDiagnostic `json:"remote_input,omitempty"`
 	Unknown         bool                   `json:"unknown_result"`
 	SuggestedAction string                 `json:"suggested_action"`
 	Available       bool                   `json:"diagnostics_available"`
+}
+
+// RemoteInputDiagnostic 仅报告远端 Bash 输入计数与状态，不包含命令或输入内容。
+type RemoteInputDiagnostic struct {
+	Pending int  `json:"pending"`
+	Dirty   bool `json:"dirty"`
+	Orphan  bool `json:"orphan"`
 }
 
 type diagnosticProvider interface{ SessionDiagnostic() Diagnostic }

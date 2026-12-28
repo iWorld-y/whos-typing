@@ -21,7 +21,7 @@ func (s *Session) RecoverRemote(ctx context.Context, confirm func(context.Contex
 
 // canRecoverRemote 由持有 s.mu 的调用方调用，不把未知结果当作已完成。
 func (s *Session) canRecoverRemote() error {
-	if s.owner != ControlHumanTakeover || s.remote == nil {
+	if s.remote == nil || (s.owner != ControlHumanTakeover && !s.canRecoverPendingPrompt()) {
 		return errors.New("只有人类接管的远端会话可以重新接入")
 	}
 	if s.remote.attaching || (s.transfer != nil && s.transfer.writing) || (s.active != nil && (!s.active.remote || s.active.injecting)) || (s.remote.orphan != nil && s.remote.orphan.injecting) {
@@ -31,6 +31,16 @@ func (s *Session) canRecoverRemote() error {
 		return errors.New("请先完成或取消当前输入，再重新接入")
 	}
 	return nil
+}
+
+// canRecoverPendingPrompt 只允许人工确认提示符，不能据此推断前台已空闲或直接清零 pending。
+func (s *Session) canRecoverPendingPrompt() bool {
+	r := s.remote
+	return s.owner == ControlHuman && r != nil && r.promptWithPending && !r.attaching &&
+		!r.dirty && !r.pasting && len(r.pasteMark) == 0 && len(r.idleOutput) == 0 &&
+		s.keys == s.submitted && !s.dirty && s.attachHumanWrites == 0 &&
+		s.queued == nil && s.active == nil && s.paste == nil && s.transfer == nil && s.direct == nil &&
+		r.orphan == nil && len(s.unconfirmed) == 0
 }
 
 // abandonRemoteRequests 在确认且发送边界稳定后放弃旧请求等待。

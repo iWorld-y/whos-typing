@@ -153,7 +153,7 @@ func (s *Session) startCommandLocked(command string, tracking *control.Command, 
 			return nil, errors.New("远端命令结果未知，请接管后使用恢复远端接入")
 		}
 		if remote {
-			return nil, errors.New("远端 Shell 尚未就绪，请完成当前输入或等待当前命令；若接入失效，请接管后使用恢复远端接入")
+			return nil, fmt.Errorf("远端 Shell 尚未就绪，请%s", s.remoteRecoveryAction())
 		}
 		return nil, errors.New("终端尚未就绪或有人工输入、命令正在执行")
 	}
@@ -284,6 +284,8 @@ func (s *Session) Write(p []byte) (int, error) {
 				return len(p), nil
 			}
 			s.abandonRemoteRequests(r.previous)
+			// 用户已明确确认恢复，握手完成前继续阻止 Agent 获取控制权。
+			s.setControl(ControlHumanTakeover)
 		}
 		s.stopIdle()
 		if !r.recovery {

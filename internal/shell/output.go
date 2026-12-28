@@ -228,9 +228,9 @@ func (s *Session) emit(p []byte) {
 	if remote := s.remote; remote != nil && remote.attaching && remote.injected && !remote.echoDone {
 		p = remote.filterAttachEcho(p, false)
 	}
-	if remote := s.remote; remote != nil && remote.ready && s.active == nil {
+	if remote := s.remote; remote != nil && (remote.ready || remote.promptWithPending) && s.active == nil {
 		remote.observeOutput(p)
-		if !remote.ready {
+		if !remote.ready && !remote.promptWithPending {
 			s.markTitleUnknown()
 		}
 	}

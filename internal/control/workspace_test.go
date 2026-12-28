@@ -474,7 +474,7 @@ type diagnosticTarget struct {
 }
 
 func (p *diagnosticTarget) SessionDiagnostic() Diagnostic {
-	return Diagnostic{Note: p.note, Control: p.ControlStatus(), Remote: "not_ready", Unknown: true, SuggestedAction: "接管终端并使用恢复远端接入", Available: true}
+	return Diagnostic{Note: p.note, Control: p.ControlStatus(), Remote: "not_ready", RemoteInput: &RemoteInputDiagnostic{Pending: 1, Orphan: true}, Unknown: true, SuggestedAction: "接管终端并使用恢复远端接入", Available: true}
 }
 
 func TestStatusSessionJSONDiagnostics(t *testing.T) {
@@ -491,6 +491,9 @@ func TestStatusSessionJSONDiagnostics(t *testing.T) {
 	}
 	if got.Control != "agent" || got.Remote != "not_ready" || !got.Unknown || !got.Available || got.SuggestedAction == "" {
 		t.Fatalf("诊断内容错误: %+v", got)
+	}
+	if got.RemoteInput == nil || got.RemoteInput.Pending != 1 || !got.RemoteInput.Orphan || got.RemoteInput.Dirty {
+		t.Fatalf("远端输入诊断丢失: %+v", got.RemoteInput)
 	}
 	if p.ControlStatus() != "agent" {
 		t.Fatal("查询改变控制方")

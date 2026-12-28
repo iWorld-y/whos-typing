@@ -12,6 +12,89 @@ import (
 	"whos-typing/internal/control"
 )
 
+func TestRemoteRecoveryAfterReleasedInteractiveReply(t *testing.T) {
+	f := remoteFixture(t)
+	attachFixture(t, f)
+	s := f.s
+	host := s.SessionIdentity().Hostname
+	checkIdentityCommand(t, s, "true", host, false, true)
+	if err := s.ReleaseControl(); err != nil {
+		t.Fatal(err)
+	}
+	write := func(input string) {
+		t.Helper()
+		if _, err := s.Write([]byte(input + "\r")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("printf '%s%s' Continue ' [Y/n] '; read -r ANSWER")
+	waitText(t, f, "Continue [Y/n] ")
+	if s.CanShowRemoteRecovery() || strings.Contains(s.SessionDiagnostic().SuggestedAction, "接管") {
+		t.Fatal("交互程序等待输入时不应提示接管或恢复")
+	}
+	for _, input := range []string{"Y", ""} {
+		write(input)
+		deadline := time.Now().Add(3 * time.Second)
+		for !s.CanShowRemoteRecovery() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		d := s.SessionDiagnostic()
+		if d.RemoteInput == nil || d.RemoteInput.Pending != 1 || d.RemoteInput.Dirty || d.RemoteInput.Orphan {
+			t.Fatalf("交互程序消费的回车应保留在诊断中: %+v", d.RemoteInput)
+		}
+		if !s.CanShowRemoteRecovery() || d.Control != "human" || d.Remote != "not_ready" || d.Unknown ||
+			!strings.Contains(d.SuggestedAction, "恢复远端接入") || strings.Contains(d.SuggestedAction, "接管") {
+			t.Fatalf("交互回答后应提供可用的恢复入口: %+v", d)
+		}
+		if _, err := s.StartCheckedCommand(t.Context(), "printf wrong", host, false, nil); err == nil || !strings.Contains(err.Error(), "恢复远端接入") || strings.Contains(err.Error(), "接管") {
+			t.Fatalf("恢复前未阻止执行或引导错误: %v", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.RecoverRemote(ctx, func(context.Context) error { return context.Canceled }); err == nil ||
+		s.ControlOwner() != ControlHuman || !s.CanShowRemoteRecovery() {
+		t.Fatalf("取消后应保留普通人工控制并允许重试: %v", err)
+	}
+	confirmed := false
+	if err := s.RecoverRemote(ctx, func(context.Context) error {
+		confirmed = true
+		return nil
+	}); err != nil || !confirmed || s.ControlOwner() != ControlAgent {
+		t.Fatalf("确认后应交还 Agent: %v", err)
+	}
+	checkIdentityCommand(t, s, "printf wrong", "wrong.invalid", false, false)
+	checkIdentityCommand(t, s, `test "$ANSWER" = Y`, host, false, true)
+}
+
+func TestRemotePendingPromptDoesNotAuthorizeInput(t *testing.T) {
+	r := &remoteSession{pending: 2}
+	s := &Session{remote: r, initSeen: true}
+	s.controlRemote(r, "C:1")
+	s.controlRemote(r, "P:2")
+	if s.CanShowRemoteRecovery() {
+		t.Fatal("过期提示符不能提供恢复入口")
+	}
+	s.controlRemote(r, "P:1")
+	if r.ready || r.pending != 1 || !s.CanShowRemoteRecovery() {
+		t.Fatal("中间提示符不能消除提前输入的第二条命令")
+	}
+	r.dirty = true
+	if s.CanShowRemoteRecovery() || s.canRecoverRemote() == nil {
+		t.Fatal("未提交输入必须阻止恢复")
+	}
+	r.dirty = false
+	s.emit([]byte("next command running"))
+	if s.CanShowRemoteRecovery() || s.canRecoverRemote() == nil || r.ready {
+		t.Fatal("新的前台输出应作废旧提示符")
+	}
+	s.controlRemote(r, "C:2")
+	s.controlRemote(r, "P:2")
+	if s.CanShowRemoteRecovery() || !r.ready || r.pending != 0 {
+		t.Fatal("第二条命令结束后应自然就绪")
+	}
+}
+
 func TestRemoteRecoveryAfterHumanInput(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string

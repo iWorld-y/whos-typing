@@ -29,6 +29,7 @@ type remoteSession struct {
 	installed             bool
 	ready                 bool
 	pending               int
+	promptWithPending     bool // 已收到配对提示符，但还有未匹配的回车，仅供人工确认恢复。
 	dirty                 bool
 	line                  []byte
 	lineEdited            bool
@@ -441,6 +442,7 @@ func (r *remoteSession) attachInputError(s *Session) error {
 }
 
 func (r *remoteSession) trackInput(s *Session, p []byte) {
+	r.promptWithPending = false
 	if match := kittyKey.FindSubmatch(p); !r.pasting && len(r.pasteMark) == 0 && len(match) != 0 {
 		code, _ := strconv.Atoi(string(match[1]))
 		mods := 1
@@ -547,6 +549,7 @@ func (r *remoteSession) observeOutput(p []byte) {
 		if !matches {
 			r.idleOutput = nil
 			r.ready = false
+			r.promptWithPending = false
 			return
 		}
 	}
@@ -583,6 +586,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 		}
 		remote.pendingPromptTransfer = nil
 		remote.ready = false
+		remote.promptWithPending = false
 		remote.clearIdentity()
 		if s.transfer != nil && s.transfer.remote == remote {
 			s.abortTransferLocked("远端 Bash 已退出", false)
@@ -624,6 +628,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 			s.failAttach(remote, attachError(control.AttachUnknown, "目标不是可交互的 Bash，或 promptvars 已关闭，或 PS1、PROMPT_COMMAND 不可修改", "请回到支持 promptvars 且允许修改 PS1 和 PROMPT_COMMAND 的交互式 Bash"))
 		} else {
 			remote.prompt = ""
+			remote.promptWithPending = false
 			if r := remote.orphan; r != nil {
 				r.tracking.Unknown("远端钩子已失效，命令结果未知")
 			}
@@ -696,6 +701,7 @@ func (s *Session) controlRemote(remote *remoteSession, mark string) bool {
 			remote.ready = r.finished && remote.pending == 0 && !remote.dirty
 		} else if remote.pending > 0 {
 			remote.pending--
+			remote.promptWithPending = remote.pending > 0
 			remote.ready = remote.pending == 0 && !remote.dirty
 			if remote.pending == 0 {
 				remote.exit = false

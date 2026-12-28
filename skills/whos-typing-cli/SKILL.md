@@ -142,6 +142,8 @@ whos-typing-cli file copy --from "$SRC_ID" /srv/artifact.tar.gz --to "$DST_ID" /
 
 ## 状态诊断与失效恢复
 
+若 `control=human`、`remote=not_ready`，先看 `suggested_action`。若提示点击「恢复远端接入」，请用户确认目标 Bash 为空提示符、没有正在运行的程序或排队输入，再从当前窗格直接点击「恢复远端接入」并确认。此时无需先点击「接管」。交互程序可能消耗回答时的回车，连续按回车无法清除残留计数。`remote_input.pending` 为未匹配的提交数，`dirty` 表示未提交输入，`orphan` 表示旧请求仍等待提示符。不能仅凭这些字段自动重新接入。
+
 使用 `whos-typing-cli --session "$SESSION_ID" session status --json` 查询控制方、远端接入状态、`note`、未知结果和建议动作。查询只读，不获取控制权。普通 `session status` 仍只输出 `agent`、`human` 或 `human_takeover`。旧窗口未提供诊断时会返回 `diagnostics_available: false`，不要将缺失字段理解为已就绪。
 
 接入 Bash 因 `set -e` 等原因退出时，有效退出通知会结束 CLI 等待；缺少命令结束标记仍报告结果未知。钩子被覆盖或无法收到退出通知时，CLI 可能等到超时。共享 Shell 的选项会跨命令保留，不要假定上一条命令设置的 `set -e` 已自动清除。
